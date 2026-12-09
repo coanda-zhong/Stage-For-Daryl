@@ -19,7 +19,7 @@ import (
 // read from raw.githubusercontent.com, which unlike api.github.com is not
 // limited to 60 requests an hour for each address, a limit that a shared
 // address, as an office's, uses up for everyone behind it.
-const VersionURL = rawHost + "/e1roy/stage-manager-for-windows/main/.version"
+const VersionURL = rawHost + "/coanda-zhong/Stage-For-Daryl/main/.version"
 
 // rawHost serves the files of a repository's branch directly, as
 // github.com does only by redirect: one hop a proxy's rule for github.com
@@ -28,7 +28,7 @@ const rawHost = "https://raw.githubusercontent.com"
 
 // Repo is the project's home. The other addresses are built on it, so a
 // move or a rename is one change here.
-const Repo = "https://github.com/e1roy/stage-manager-for-windows"
+const Repo = "https://github.com/coanda-zhong/Stage-For-Daryl"
 
 // ReleasesURL is the page of the latest release, where its installer is.
 const ReleasesURL = Repo + "/releases/latest"
@@ -52,7 +52,7 @@ func Latest(ctx context.Context, src string, proxy Proxy) (Release, error) {
 		return Release{}, err
 	}
 	// GitHub turns requests without a User-Agent away.
-	req.Header.Set("User-Agent", "StageManagerForWindows")
+	req.Header.Set("User-Agent", "StageForDaryl")
 	if proxy != nil {
 		if u, err := proxy(req); err != nil || u == nil {
 			proxy = nil

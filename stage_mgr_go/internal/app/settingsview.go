@@ -10,7 +10,6 @@ import (
 
 	"github.com/e1roy/stage_manager_for_windows/internal/i18n"
 	"github.com/e1roy/stage_manager_for_windows/internal/settings"
-	"github.com/e1roy/stage_manager_for_windows/internal/update"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -19,11 +18,15 @@ import (
 // settingsWindow edits a copy of the settings and applies every change at
 // once, as Windows' own Settings does.
 type settingsWindow struct {
-	a       *App
-	win     *mygo.Window
-	s       settings.Settings
-	mode    int
-	quality int
+	a            *App
+	win          *mygo.Window
+	s            settings.Settings
+	mode         int
+	quality      int
+	preview      int
+	desktopClick int
+	gpu          int
+	showLicense  bool
 	// tab is the pane shown, an index into settingsIcons.
 	tab int
 	// tilt is the tilt as its slider sets it, which slides between the
@@ -41,11 +44,6 @@ type settingsWindow struct {
 }
 
 func (a *App) openSettings() {
-	// The last check could not reach GitHub: the about pane tries again,
-	// rather than wait hours for the next.
-	if a.checkFailed {
-		a.checkUpdate()
-	}
 	if sw := a.settingsUI; sw != nil {
 		sw.win.Show()
 		winapi.Activate(winapi.HWND(sw.win.NativeHandle()))
@@ -95,6 +93,21 @@ func (sw *settingsWindow) load() {
 		sw.mode = 1
 	}
 	sw.quality = slices.Index(qualities, sw.s.Quality)
+	if sw.quality < 0 {
+		sw.quality = 1
+	}
+	sw.preview = slices.Index(previewModes, sw.s.PreviewMode)
+	if sw.preview < 0 {
+		sw.preview = 0
+	}
+	sw.desktopClick = 0
+	if sw.s.ClickDesktopMode == settings.DesktopClickDouble {
+		sw.desktopClick = 1
+	}
+	sw.gpu = slices.Index(gpuModes, sw.s.GPU)
+	if sw.gpu < 0 {
+		sw.gpu = 0
+	}
 	sw.tilt = float64(sw.s.Tilt)
 }
 
@@ -137,7 +150,11 @@ const minSettingsHeight = 420
 // qualities are the choices of the quality control, in its order.
 var qualities = []settings.Quality{settings.Low, settings.Medium, settings.High}
 
-const repo = update.Repo
+// previewModes are the choices of the sidebar thumbnail refresh control.
+var previewModes = []settings.PreviewMode{settings.PreviewOnDemand, settings.Preview5s, settings.Preview2s}
+
+// gpuModes are the choices of the GPU rendering control, in its order.
+var gpuModes = []settings.GPUMode{settings.GPUAuto, settings.GPUOn, settings.GPUOff}
 
 func (sw *settingsWindow) apply() {
 	sw.a.applySettings(sw.s)
@@ -172,16 +189,10 @@ const navWidth, navCompact, compactBelow = 184, 48, 700
 // that a row's title is far from its control.
 const paneMaxWidth = 720
 
-// uiDotColor is dotColor, the red dot of a newer release, as the panes
-// paint it.
-var uiDotColor = ui.RGBA(dotColor.R, dotColor.G, dotColor.B, 1)
-
 var (
 	appIcon    = lineIcon(`<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/>`)
 	removeIcon = lineIcon(`<path d="M6 6l12 12M18 6L6 18"/>`)
 	infoIcon   = lineIcon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/>`)
-	// refreshIcon asks again, now, rather than at the next check.
-	refreshIcon = lineIcon(`<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5V9H15"/>`)
 )
 
 // lineIcon makes a 24×24 outline icon of the shapes in body.
@@ -263,9 +274,9 @@ func explain(desc string, opts []option) *tip {
 // on, dimmed while it is off, and its control is handed the form, disabled
 // then. It keeps the left edge every row's text shares rather than indent
 // under it.
-func (f form) child(c *ui.Context, on bool, title, desc string, control func(form)) {
+func (f form) child(c *ui.Context, on bool, title, desc string, control func(form), opts ...option) {
 	f.disabled = !on
-	f.rowAt(c, !on, title, "", explain(desc, nil), func() { control(f) })
+	f.rowAt(c, !on, title, "", explain(desc, opts), func() { control(f) })
 }
 
 // rowH is the height of every row, which lines them all up whether their
@@ -468,7 +479,6 @@ func (sw *settingsWindow) nav(c *ui.Context, t *ui.Theme, names []string, compac
 	if compact {
 		width = navCompact
 	}
-	_, dot := sw.a.newer()
 	tabs := ui.TabsBase(c, &sw.tab, len(names))
 	tabs.List.Column().Justify(ui.Start).AlignItems(ui.Stretch).Width(width).Shrink(0).Gap(1).Padding(10, 6).Children(func() {
 		for i, name := range names {
@@ -488,19 +498,11 @@ func (sw *settingsWindow) nav(c *ui.Context, t *ui.Theme, names []string, compac
 				}
 				ui.Box(c).Size(16, 16).Shrink(0).Children(func() {
 					ui.Icon(c, settingsIcons[i]).FontSize(16).TextColor(t.Text)
-					// A newer release puts the tray icon's red dot on the
-					// about pane too.
-					if dot && i == aboutTab && compact {
-						ui.Box(c).Absolute().Top(-2).Right(-3).Size(7, 7).Radius(3.5).Background(uiDotColor)
-					}
 				})
 				if compact {
 					return
 				}
 				ui.Text(c, name).SingleLine().Grow(1).Shrink(1)
-				if dot && i == aboutTab {
-					ui.Box(c).Size(8, 8).Shrink(0).Radius(4).Background(uiDotColor)
-				}
 			})
 		}
 	})
@@ -686,6 +688,11 @@ func (sw *settingsWindow) stripPane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		})
+		f.row(c, tr.ShowCloseButton, tr.ShowCloseButtonDesc, func() {
+			if ui.Switch(c, &sw.s.ShowCloseButton).Changed() {
+				sw.apply()
+			}
+		})
 		// The stage's own card, listed in its slot, as a ghost.
 		f.row(c, tr.AllStages, "", func() {
 			if ui.Switch(c, &sw.s.AllStages).Changed() {
@@ -845,21 +852,45 @@ func (sw *settingsWindow) stagePane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		})
-		desc := tr.ClickDesktopDesc
-		if !sw.s.HideInactive {
-			desc = tr.ClickDesktopNeedsHide
-		}
-		f.child(c, sw.s.HideInactive, tr.ClickDesktop, desc, func(f form) {
-			if ui.Switch(c, &sw.s.ClickDesktopClears).Disabled(f.disabled).Changed() {
+		f.row(c, tr.IncludeMinimized, tr.IncludeMinimizedDesc, func() {
+			if ui.Switch(c, &sw.s.IncludeMinimized).Changed() {
 				sw.apply()
 			}
 		})
-		desc = tr.MinimizeToStripDesc
+		f.row(c, tr.ClickDesktop, tr.ClickDesktopDesc, func() {
+			if ui.Switch(c, &sw.s.ClickDesktopClears).Changed() {
+				sw.apply()
+			}
+		})
+		f.child(c, sw.s.ClickDesktopClears, tr.ClickDesktopRestore, tr.ClickDesktopRestoreDesc, func(f form) {
+			if ui.Switch(c, &sw.s.ClickDesktopRestores).Disabled(f.disabled).Changed() {
+				sw.apply()
+			}
+		})
+		f.child(c, sw.s.ClickDesktopClears, tr.ClickDesktopMode, tr.ClickDesktopModeDesc, func(f form) {
+			if ui.Segmented(c, &sw.desktopClick, tr.ClickSingle, tr.ClickDouble).Disabled(f.disabled).Changed() {
+				sw.s.ClickDesktopMode = settings.DesktopClickSingle
+				if sw.desktopClick == 1 {
+					sw.s.ClickDesktopMode = settings.DesktopClickDouble
+				}
+				sw.apply()
+			}
+		})
+		desc := tr.MinimizeToStripDesc
 		if !sw.s.HideInactive {
 			desc = tr.ClickDesktopNeedsHide
 		}
 		f.child(c, sw.s.HideInactive, tr.MinimizeToStrip, desc, func(f form) {
 			if ui.Switch(c, &sw.s.MinimizeToStrip).Disabled(f.disabled).Changed() {
+				sw.apply()
+			}
+		})
+		desc = tr.MinimizeReturnPreviousDesc
+		if !sw.s.HideInactive {
+			desc = tr.ClickDesktopNeedsHide
+		}
+		f.child(c, sw.s.HideInactive, tr.MinimizeReturnPrevious, desc, func(f form) {
+			if ui.Switch(c, &sw.s.MinimizeReturnPrevious).Disabled(f.disabled).Changed() {
 				sw.apply()
 			}
 		})
@@ -890,16 +921,46 @@ func (sw *settingsWindow) stagePane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		})
-		f.row(c, tr.Quality, tr.QualityDesc, func() {
+		qualitySubs := []string{tr.LowSub, tr.MediumSub, tr.HighSub}
+		qualityOpts := []option{
+			{tr.Low, tr.LowDesc, sw.quality == 0},
+			{tr.Medium, tr.MediumDesc, sw.quality == 1},
+			{tr.High, tr.HighDesc, sw.quality == 2},
+		}
+		qIdx := min(max(sw.quality, 0), len(qualitySubs)-1)
+		f.rowAt(c, false, tr.Quality, qualitySubs[qIdx], explain(tr.QualityDesc, qualityOpts), func() {
 			if ui.Segmented(c, &sw.quality, tr.Low, tr.Medium, tr.High).Changed() {
 				sw.s.Quality = qualities[sw.quality]
 				sw.apply()
 			}
-		}, option{tr.Low, tr.LowDesc, sw.quality == 0}, option{tr.Medium, tr.MediumDesc, sw.quality == 1}, option{tr.High, tr.HighDesc, sw.quality == 2})
+		})
+		previewSubs := []string{tr.PreviewOnDemandSub, tr.Preview5sSub, tr.Preview2sSub}
+		previewOpts := []option{
+			{tr.PreviewOnDemand, tr.PreviewOnDemandDesc, sw.preview == 0},
+			{tr.Preview5s, tr.Preview5sDesc, sw.preview == 1},
+			{tr.Preview2s, tr.Preview2sDesc, sw.preview == 2},
+		}
+		pIdx := min(max(sw.preview, 0), len(previewSubs)-1)
+		f.rowAt(c, false, tr.PreviewRefresh, previewSubs[pIdx], explain(tr.PreviewRefreshDesc, previewOpts), func() {
+			if ui.Segmented(c, &sw.preview, tr.PreviewOnDemand, tr.Preview5s, tr.Preview2s).Changed() {
+				sw.s.PreviewMode = previewModes[sw.preview]
+				sw.apply()
+			}
+		})
 		f.row(c, tr.LightFlights, tr.LightFlightsDesc, func() {
 			if ui.Switch(c, &sw.s.LightFlights).Changed() {
 				sw.apply()
 			}
+		})
+		f.row(c, tr.GPURender, tr.GPURenderDesc, func() {
+			if ui.Segmented(c, &sw.gpu, tr.GPUAuto, tr.GPUOn, tr.GPUOff).Changed() {
+				sw.s.GPU = gpuModes[sw.gpu]
+				sw.apply()
+				sw.notice = tr.RestartRequired
+			}
+		}, option{tr.GPUAuto, tr.GPUAutoDesc, sw.gpu == 0}, option{tr.GPUOn, tr.GPUOnDesc, sw.gpu == 1}, option{tr.GPUOff, tr.GPUOffDesc, sw.gpu == 2})
+		f.row(c, tr.Renderer, tr.RendererDesc, func() {
+			ui.Text(c, sw.a.rendererLabel(tr)).FontSize(12).TextColor(f.t.TextMuted).SingleLine()
 		})
 	})
 }
@@ -1035,58 +1096,52 @@ func (sw *settingsWindow) browse(tr *i18n.Strings, add func(exe string)) {
 	}()
 }
 
-// aboutPane is the app's own page, as the About window of a Mac app: who
-// it is, which version, and where it lives.
+const mitLicenseText = `MIT License
+
+Copyright (c) 2026 Renkai
+Copyright (c) 2026 e1roy
+Copyright (c) 2026 Daryl
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.`
+
+// aboutPane shows the app identity, upstream credits, and expandable MIT license.
 func (sw *settingsWindow) aboutPane(c *ui.Context, f form, tr *i18n.Strings) {
 	t := f.t
-	ui.Column(c).AlignItems(ui.Center).Gap(4).Margin(20, 0, 8, 0).Children(func() {
+	ver := mygo.App.Version()
+	sub := tr.AboutSubtitle
+	if ver != "" {
+		sub = fmt.Sprintf("%s · v%s", tr.AboutSubtitle, strings.TrimPrefix(ver, "v"))
+	}
+	ui.Column(c).AlignItems(ui.Center).Gap(4).Margin(36, 0, 12, 0).Children(func() {
 		if sw.icon0 != nil {
-			ui.Image(c, sw.icon0).Size(64, 64).Margin(0, 0, 6, 0)
+			ui.Image(c, sw.icon0).Size(64, 64).Margin(0, 0, 8, 0)
 		}
 		ui.Text(c, tr.AppName).FontSize(20).Bold()
-		ui.Text(c, tr.Tagline).TextColor(t.TextMuted).TextAlign(ui.Center)
-		ui.Text(c, fmt.Sprintf(tr.Version, mygo.App.Version())).FontSize(12).TextColor(t.TextMuted).Margin(6, 0, 0, 0)
-		// The version released last, as the last check found it: with a
-		// red dot and the way to it when it is newer than the one running,
-		// and with a way to ask again now rather than at the next check.
-		// Nothing of it shows while checks are off.
-		if sw.a.settings.CheckUpdates {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				if r, ok := sw.a.newer(); ok {
-					ui.Box(c).Size(8, 8).Radius(4).Background(uiDotColor)
-					ui.Text(c, fmt.Sprintf(tr.LatestVersion, r.Version)).FontSize(12)
-					ui.Link(c, tr.Download, r.URL).FontSize(12).Margin(0, 0, 0, 4)
-				} else if sw.a.unchecked() {
-					ui.Text(c, tr.UpdateUnknown).FontSize(12).TextColor(t.TextMuted)
-					ui.Link(c, tr.SeeReleases, update.ReleasesURL).FontSize(12)
-				} else if v := sw.a.published.Version; v != "" {
-					ui.Text(c, fmt.Sprintf(tr.LatestVersion, v)).FontSize(12).TextColor(t.TextMuted)
-				}
-				// A check on its way is not asked for twice: the button
-				// greys out until it comes back.
-				if ui.Button(c, "").Label(tr.CheckNow).Tooltip(tr.CheckNow).Disabled(sw.a.checking).Children(func() {
-					ui.Icon(c, refreshIcon).FontSize(14).TextColor(t.TextMuted)
-				}).Clicked() {
-					sw.a.checkUpdate()
-				}
+		ui.Text(c, sub).TextColor(t.TextMuted).TextAlign(ui.Center)
+		ui.Text(c, tr.AboutCredits).FontSize(12).TextColor(t.TextMuted).TextAlign(ui.Center).Margin(4, 0, 0, 0)
+
+		link := ui.Box(c.Key("mit-toggle")).Margin(12, 0, 0, 0).Padding(4, 12).Radius(6).Cursor(ui.CursorPointer)
+		linkColor := t.TextMuted
+		if link.Hovered() || sw.showLicense {
+			linkColor = t.Accent
+			link.Background(t.Text.Alpha(0.05))
+		}
+		link.Children(func() {
+			ui.Text(c, tr.OpenSourceLicense).FontSize(12).TextColor(linkColor)
+		})
+		if link.Clicked() {
+			sw.showLicense = !sw.showLicense
+		}
+		if sw.showLicense {
+			ui.Box(c.Key("mit-card")).WidthPercent(100).Margin(10, 0, 0, 0).Padding(12, 14).Radius(8).
+				Background(f.card).Border(1, t.Border).Children(func() {
+				ui.Text(c, mitLicenseText).FontSize(11).TextColor(t.TextMuted)
 			})
 		}
-		ui.Row(c).Gap(16).Margin(10, 0, 0, 0).Children(func() {
-			ui.Link(c, tr.Website, repo)
-			ui.Link(c, tr.Issues, repo+"/issues")
-		})
-		ui.Text(c, tr.Privacy).FontSize(12).TextColor(t.TextMuted).Margin(16, 0, 0, 0)
-		ui.Row(c).Gap(6).Children(func() {
-			ui.Text(c, tr.Copyright).FontSize(12).TextColor(t.TextMuted)
-			ui.Link(c, tr.License, repo+"/blob/main/LICENSE").FontSize(12)
-		})
-	})
-	f.section(c, "", func() {
-		f.row(c, tr.CheckUpdates, tr.CheckUpdatesDesc, func() {
-			if ui.Switch(c, &sw.s.CheckUpdates).Changed() {
-				sw.apply()
-			}
-		})
 	})
 }
 

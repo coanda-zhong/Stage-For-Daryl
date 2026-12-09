@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/parking"
@@ -43,6 +44,57 @@ func logToFile(dataDir string) {
 	// MultiWriter stops at the first writer that fails.
 	log.SetOutput(io.MultiWriter(f, os.Stderr))
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
+}
+
+var clickTrace struct {
+	mu    sync.Mutex
+	path  string
+	f     *os.File
+	lines int
+}
+
+// initClickTrace prepares a small rolling diagnostic trace of desktop-click
+// decisions in dataDir/click-trace.log so issues on remote or multi-overlay
+// desktops can be diagnosed without launching a debug console.
+func initClickTrace(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	os.MkdirAll(dataDir, 0o755)
+	p := filepath.Join(dataDir, "click-trace.log")
+	f, err := os.Create(p)
+	if err != nil {
+		return
+	}
+	clickTrace.mu.Lock()
+	if clickTrace.f != nil {
+		clickTrace.f.Close()
+	}
+	clickTrace.path = p
+	clickTrace.f = f
+	clickTrace.lines = 0
+	clickTrace.mu.Unlock()
+}
+
+func traceClick(format string, args ...any) {
+	clickTrace.mu.Lock()
+	defer clickTrace.mu.Unlock()
+	if clickTrace.f == nil {
+		return
+	}
+	if clickTrace.lines >= 300 {
+		clickTrace.f.Close()
+		f, err := os.Create(clickTrace.path)
+		if err != nil {
+			clickTrace.f = nil
+			return
+		}
+		clickTrace.f = f
+		clickTrace.lines = 0
+	}
+	ts := time.Now().Format("15:04:05.000")
+	fmt.Fprintf(clickTrace.f, "%s "+format+"\n", append([]any{ts}, args...)...)
+	clickTrace.lines++
 }
 
 // hangTimeout is how long the main thread may not answer before the

@@ -4,7 +4,10 @@
 package app
 
 import (
+	"fmt"
+	"image"
 	"log"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -171,8 +174,16 @@ type App struct {
 
 	displays []*display // primary first
 	windows  []catalog.Window
-	seen     map[winapi.HWND]time.Time // when a window was first listed
-	lost     map[winapi.HWND]time.Time // when a window was first seen off every display, unparked
+	seen     map[winapi.HWND]time.Time   // when a window was first listed
+	lost     map[winapi.HWND]time.Time   // when a window was first seen off every display, unparked
+	warming  map[winapi.HWND]winapi.Rect // iconic windows temporarily off-screen for thumbnail warmup
+	warmed   map[winapi.HWND]bool        // iconic windows already warmed once while minimized
+	lastPos  map[string]closedWindowPos
+	livePos  map[winapi.HWND]struct {
+		prog   string
+		device string
+		rect   winapi.Rect
+	}
 
 	ready bool // the first stage is set
 	// hold is what has the stages to itself (switch.go): a switch, the
@@ -211,11 +222,24 @@ type App struct {
 	// thread of its own: a copy, replaced whole, never changed.
 	calmShared atomic.Pointer[map[winapi.HWND]bool]
 	// unhookMinButton gives the minimize button back to Windows (events.go).
-	unhookMinButton  func()
-	unhookWinDesktop func()
+	unhookMinButton    func()
+	unhookWinDesktop   func()
+	unhookDesktopClick func()
 	// unhookWinTab gives Win+Tab back to Task View, while the overview
 	// has it (events.go).
 	unhookWinTab func()
+	// desktopHoldUntil suppresses automatic stage refill briefly after Win+D
+	// or a desktop click clears windows.
+	desktopHoldUntil time.Time
+	// minimizeGuardUntil suppresses Windows Z-order foreground bounces to a
+	// parked window briefly after a manual minimize or desktop clear.
+	minimizeGuardUntil time.Time
+	// desktopClicks tracks consecutive clicks on blank wallpaper or blank strip
+	// space for single/double-click triggering.
+	desktopClicks     desktopClickCounter
+	lastDesktopToggle time.Time
+	// gpuName caches the primary display adapter name detected at startup.
+	gpuName string
 
 	// drag is the window the user is moving, if any.
 	drag *drag
@@ -276,6 +300,8 @@ func Start(o Options) *App {
 		media:      newMedia(),
 		seen:       map[winapi.HWND]time.Time{},
 		lost:       map[winapi.HWND]time.Time{},
+		warming:    map[winapi.HWND]winapi.Rect{},
+		warmed:     map[winapi.HWND]bool{},
 		queued:     map[*display]*switchRequest{},
 		minimizing: map[winapi.HWND]*minimizeTarget{},
 		calm:       map[winapi.HWND]bool{},
@@ -283,16 +309,22 @@ func Start(o Options) *App {
 		sysLang:    i18n.FromLANGID(winapi.UILanguage()),
 	}
 	a.settings = a.store.Load()
+	a.gpuName = winapi.PrimaryGPU()
 	a.media.apply(a.settings)
 	a.grouping = a.settings.Clone()
 	a.cat.Splits = func(exe string) bool { return a.grouping.Splits(exe) }
+	a.cat.IncludeMinimized = func() bool { return a.settings.IncludeMinimized }
+	a.cat.IconicOverride = func(h winapi.HWND) (winapi.Rect, bool) {
+		r, ok := a.warming[h]
+		return r, ok
+	}
 	// Windows a crashed run left off the desktop come back first.
 	logToFile(o.DataDir)
+	initClickTrace(o.DataDir)
 	a.park.Logf = debugf
 	a.park.Recover()
 	watchMainThread(o.DataDir)
 	a.setUpTray()
-	a.startUpdateChecks()
 	a.flights = newFlights(a)
 	a.syncDisplays()
 	a.hookEvents()
@@ -387,9 +419,10 @@ func (a *App) stagedOn(w catalog.Window) *display {
 	return nil
 }
 
-// hidden reports whether a window is off the desktop: parked. Minimized
-// windows are not listed at all, so they never reach here.
-func (a *App) hidden(w catalog.Window) bool { return a.park.IsParked(w.HWND) }
+// hidden reports whether a window is off the desktop: parked or minimized.
+func (a *App) hidden(w catalog.Window) bool {
+	return w.Iconic || (a.park != nil && a.park.IsParked(w.HWND))
+}
 
 // groupsOf groups the windows of a display by app, in z-order.
 func (a *App) groupsOf(d *display) []*group {
@@ -563,7 +596,7 @@ func (a *App) rescueLost(now time.Time) {
 	lost := map[winapi.HWND]time.Time{}
 	for _, w := range a.windows {
 		h := w.HWND
-		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || winapi.IsZoomed(h) || winapi.OnAnyMonitor(w.Frame) {
+		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || w.Iconic || winapi.IsZoomed(h) || winapi.OnAnyMonitor(w.Frame) {
 			continue
 		}
 		since, ok := a.lost[h]
@@ -631,6 +664,13 @@ func (a *App) initStage() {
 			}
 		}
 		d.model.Init(pick, now)
+		var offStage []string
+		for _, g := range groups {
+			if g.app != pick {
+				offStage = append(offStage, g.app)
+			}
+		}
+		d.model.SeedRecent(offStage)
 		if a.settings.HideInactive {
 			for _, g := range groups {
 				if g.app == pick {
@@ -648,7 +688,7 @@ func (a *App) initStage() {
 	// stay one too, for when they go.
 	var rest []winapi.HWND
 	for _, w := range a.windows {
-		if !slices.Contains(leaving, w.HWND) {
+		if !w.Iconic && !slices.Contains(leaving, w.HWND) {
 			rest = append(rest, w.HWND)
 		}
 	}
@@ -694,21 +734,31 @@ func (a *App) refresh() {
 		return
 	}
 	now := time.Now()
+	prevSeen := make(map[winapi.HWND]bool, len(a.seen))
+	for h := range a.seen {
+		prevSeen[h] = true
+	}
 	alive := map[winapi.HWND]bool{}
 	for _, w := range a.windows {
 		alive[w.HWND] = true
 		if _, ok := a.seen[w.HWND]; !ok {
 			a.seen[w.HWND] = now
 		}
+		if !w.Iconic {
+			delete(a.warmed, w.HWND)
+		}
 	}
 	for h := range a.seen {
 		if !alive[h] {
 			delete(a.seen, h)
+			delete(a.warmed, h)
 		}
 	}
+	a.trackAndFixDrift(prevSeen)
 	a.media.forget(alive)
 	a.rescueLost(now)
 	var want []winapi.HWND
+	var liveCards []winapi.HWND
 	if a.drag != nil && !winapi.IsWindow(a.drag.h) {
 		// Closed mid-drag, with no end of the move to tell.
 		a.drag = nil
@@ -727,37 +777,75 @@ func (a *App) refresh() {
 			}
 		}
 		// While a window is dragged, the display it left keeps its app:
-		// the user may bring it back.
+		// the user may bring it back. Only auto-refill when HideInactive is
+		// active, the user is not intentionally viewing the desktop, and (if
+		// the app was minimized rather than closed) MinimizeReturnPrevious is on.
 		if !dragging {
 			if gone := d.model.Prune(func(app string) bool { return visible[app] }, now); len(gone) > 0 && d.model.Empty() {
-				d.refill = true
+				if a.settings.HideInactive && a.settings.MinimizeReturnPrevious &&
+					!now.Before(a.desktopHoldUntil) && !catalog.IsDesktop(winapi.Foreground()) {
+					d.refill = true
+				}
 			}
 		}
 		a.parkStrays(d, groups, now)
 		a.arrange(d, groups, now)
+		type liveCand struct {
+			h       winapi.HWND
+			at      time.Time
+			primary bool
+		}
+		var liveCands []liveCand
+		stripVisible := d.strip != nil && d.strip.visible && d.strip.shown && !d.strip.fullScreen && !d.covered
+		var pollInterval time.Duration
+		pollBatch := 0
+		switch a.settings.PreviewMode {
+		case settings.Preview5s:
+			pollInterval, pollBatch = 5*time.Second, 1
+		case settings.Preview2s:
+			pollInterval, pollBatch = 2*time.Second, 2
+		}
+		primaryRestore := ""
+		if d.model.Empty() {
+			if rs := a.restoreSetFor(d); rs != nil {
+				primaryRestore = rs.key
+			}
+		}
 		for _, s := range d.sets {
 			for _, w := range s.stacked() {
-				// Windows on the desktop change; refresh their stills now and then.
-				// Not those of the stage's own card: the user is in them, and
-				// a capture makes some apps flash. It keeps the still they left
-				// with, and takes a fresh one as the pointer comes to the strip
-				// (freshenStage).
 				st := a.media.still(w.HWND)
-				stale := st == nil || (!a.hidden(w) && !s.staged && time.Since(st.at) > 5*time.Second)
-				if stale && time.Since(a.media.tried[w.HWND]) > 3*time.Second {
+				if !w.Iconic && st == nil && time.Since(a.media.tried[w.HWND]) > 3*time.Second {
 					want = append(want, w.HWND)
+				} else if pollBatch > 0 && stripVisible && !w.Iconic && !s.staged && st != nil {
+					if time.Since(st.at) >= pollInterval && time.Since(a.media.tried[w.HWND]) >= pollInterval {
+						liveCands = append(liveCands, liveCand{h: w.HWND, at: st.at, primary: s.key == primaryRestore})
+					}
 				}
 			}
 			for _, g := range s.apps {
 				a.media.icon(g.front())
 			}
 		}
+		if len(liveCands) > 0 {
+			slices.SortFunc(liveCands, func(x, y liveCand) int { return x.at.Compare(y.at) })
+			for i := 0; i < min(pollBatch, len(liveCands)); i++ {
+				if liveCands[i].primary {
+					want = append(want, liveCands[i].h)
+				} else {
+					liveCards = append(liveCards, liveCands[i].h)
+				}
+			}
+		}
 		// The stage's apps, which may never have had a card, show their
-		// icons in the stage's list (lineup.go). An icon is keyed by its
-		// app, so this loads each at most once.
+		// icons in the stage's list (lineup.go), and newly opened windows get
+		// an initial still so minimizing them later already has a thumbnail.
 		for _, g := range d.onStage {
 			for _, w := range g.windows {
 				a.media.icon(w)
+				if !w.Iconic && a.media.still(w.HWND) == nil && now.Sub(a.seen[w.HWND]) > 350*time.Millisecond &&
+					time.Since(a.media.tried[w.HWND]) > 3*time.Second && !slices.Contains(want, w.HWND) {
+					want = append(want, w.HWND)
+				}
 			}
 		}
 		d.covered = a.covered(d)
@@ -767,8 +855,68 @@ func (a *App) refresh() {
 	if len(want) > 0 {
 		a.media.capture(want, false, 3*time.Second, a.redraw)
 	}
+	if len(liveCards) > 0 {
+		a.media.captureCard(liveCards, a.redraw)
+	}
 	a.redraw()
 	a.refill()
+	a.warmupNextIconic()
+}
+
+// warmupNextIconic silently captures a thumbnail off-screen for one minimized
+// sidebar window at a time when it has no still yet (such as apps that were
+// already minimized before Stage For Daryl launched).
+func (a *App) warmupNextIconic() {
+	if !a.ready || a.busy() || a.quitting || len(a.warming) > 0 || len(a.minimizing) > 0 {
+		return
+	}
+	var target *catalog.Window
+	for _, d := range a.displays {
+		if !a.managed(d) {
+			continue
+		}
+		for _, s := range d.sets {
+			for i := range s.windows {
+				w := &s.windows[i]
+				if w.Iconic && a.media.still(w.HWND) == nil && !a.warmed[w.HWND] && !winapi.IsHung(w.HWND) {
+					target = w
+					break
+				}
+			}
+			if target != nil {
+				break
+			}
+		}
+		if target != nil {
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	h := target.HWND
+	a.warmed[h] = true
+	a.warming[h] = target.Frame
+	go func() {
+		img := winapi.CaptureIconic(h, cardStillHeight)
+		var card *image.RGBA
+		if img != nil {
+			card = img
+			if img.Rect.Dy() > cardStillHeight {
+				card = shrink(img, cardStillHeight)
+			}
+		}
+		post(func() {
+			delete(a.warming, h)
+			if img != nil && !a.quitting {
+				a.media.take([]shot{{h: h, img: img, card: card, cardOnly: true}})
+				a.redraw()
+			}
+			if !a.quitting {
+				after(80*time.Millisecond, a.warmupNextIconic)
+			}
+		})
+	}()
 }
 
 // refill brings back the apps a display's stage had before those that
@@ -779,6 +927,14 @@ func (a *App) refresh() {
 // closing it hands the foreground back to them, not to the parked window
 // it took the place of.
 func (a *App) refill() {
+	now := time.Now()
+	fgRaw := winapi.Foreground()
+	if !a.settings.HideInactive || now.Before(a.desktopHoldUntil) || catalog.IsDesktop(fgRaw) {
+		for _, d := range a.displays {
+			d.refill = false
+		}
+		return
+	}
 	for _, d := range a.displays {
 		if !d.refill {
 			continue
@@ -798,9 +954,20 @@ func (a *App) refill() {
 		if prev == nil {
 			continue
 		}
+		// Never auto-pop a stage whose windows were all explicitly minimized.
+		hasParked := false
+		for _, w := range a.windows {
+			if !w.Iconic && a.displayOf(w) == d && slices.Contains(prev, w.App) {
+				hasParked = true
+				break
+			}
+		}
+		if !hasParked {
+			continue
+		}
 		// The apps come back in front only when nothing else is: a window
 		// the foreground went to on another display keeps it.
-		fg := catalog.RootOwner(winapi.Foreground())
+		fg := catalog.RootOwner(fgRaw)
 		i := slices.IndexFunc(a.windows, func(w catalog.Window) bool { return w.HWND == fg })
 		if i >= 0 && a.displayOf(a.windows[i]) == d {
 			continue
@@ -982,6 +1149,29 @@ func (a *App) tr() *i18n.Strings {
 		l = a.sysLang
 	}
 	return i18n.For(l)
+}
+
+// rendererLabel returns a human-readable description of the active renderer.
+func (a *App) rendererLabel(tr *i18n.Strings) string {
+	env := strings.TrimSpace(os.Getenv("MYGO_GPU"))
+	if env == "0" {
+		return tr.RendererSoftware
+	}
+	gpu := a.gpuName
+	if gpu == "" {
+		gpu = winapi.PrimaryGPU()
+		a.gpuName = gpu
+	}
+	if env == "1" {
+		if gpu == "" {
+			gpu = tr.RendererUnknown
+		}
+		return fmt.Sprintf(tr.RendererGPU, gpu)
+	}
+	if winapi.IsSoftwareGPUName(gpu) {
+		return tr.RendererSoftware
+	}
+	return fmt.Sprintf(tr.RendererGPU, gpu)
 }
 
 // applySettings takes new settings from the settings window.

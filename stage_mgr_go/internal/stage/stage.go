@@ -313,6 +313,16 @@ func (d *Display) Previous() []string {
 	return nil
 }
 
+// SeedRecent appends apps (front-most first) that are not yet in recent so
+// restoring from an empty desktop after startup knows the initial Z-order.
+func (d *Display) SeedRecent(apps []string) {
+	for _, a := range apps {
+		if a != "" && !d.OnStage(a) && !slices.Contains(d.recent, a) {
+			d.recent = append(d.recent, a)
+		}
+	}
+}
+
 // Split breaks the set of app in the strip into sets of one app each, in
 // its place. A kept strip (Keep) can break the stage's set too: the apps
 // stay on the stage until the next switch, which leaves each in a slot of

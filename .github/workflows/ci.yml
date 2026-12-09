@@ -93,8 +93,8 @@ jobs:
       - name: Test
         run: go test ./...
 
-      # Writes build/windows-amd64/StageManagerForWindows.exe and, with NSIS
-      # downloaded by mygo, stagemanagerforwindows-setup-<version>-amd64.exe.
+      # Writes build/windows-amd64/Stage For Daryl.exe and, with NSIS
+      # downloaded by mygo, stage-for-daryl-setup-<version>-amd64.exe.
       - name: Package
         run: go tool mygo build
 
@@ -106,9 +106,9 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: StageManagerForWindows-windows-amd64
+          name: StageForDaryl-windows-amd64
           path: |
-            stage_mgr_go/build/windows-amd64/StageManagerForWindows.exe
+            stage_mgr_go/build/windows-amd64/Stage For Daryl.exe
             stage_mgr_go/build/windows-amd64/*-setup-*.exe
           if-no-files-found: error
 
@@ -140,9 +140,9 @@ jobs:
           tag="${{ inputs.publish_tag }}"
           [ -n "$tag" ] || tag="$GITHUB_REF_NAME"
           version="${tag#v}"
-          mv assets/StageManagerForWindows.exe "assets/StageManagerForWindows.${version}.amd64.exe"
-          mv "assets/stagemanagerforwindows-setup-${version}-amd64.exe" \
-             "assets/StageManagerForWindows.Setup.${version}.amd64.exe"
+          mv "assets/Stage For Daryl.exe" "assets/StageForDaryl.${version}.amd64.exe"
+          mv "assets/stage-for-daryl-setup-${version}-amd64.exe" \
+             "assets/StageForDaryl.Setup.${version}.amd64.exe"
           {
             echo "RELEASE_TAG=$tag"
             echo "RELEASE_VERSION=$version"

@@ -66,11 +66,173 @@ func TaskbarCornerFree() bool {
 	return ok && da == 0
 }
 
+var (
+	procFindWindowW      = user32.NewProc("FindWindowW")
+	procGetGUIThreadInfo = user32.NewProc("GetGUIThreadInfo")
+)
+
+type guiThreadInfo struct {
+	Size      uint32
+	Flags     uint32
+	Active    HWND
+	Focus     HWND
+	Capture   HWND
+	MenuOwner HWND
+	MoveSize  HWND
+	Caret     HWND
+	CaretRect Rect
+}
+
+func findVisiblePopup(class string) HWND {
+	cls, _ := syscall.UTF16PtrFromString(class)
+	r, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(cls)), 0)
+	h := HWND(r)
+	if h == 0 || !IsWindowVisible(h) || IsCloaked(h) || WindowRect(h).Empty() {
+		return 0
+	}
+	return h
+}
+
+// IsPopupOrFlyoutOpenLockFree reports whether any popup menu, dropdown, tray
+// hidden-icon overflow panel (^), Start menu, search, or notification/control
+// flyout is visibly open right now. It uses only direct Win32 queries without
+// mutexes so it is safe to call on the low-level mouse hook thread at
+// WM_LBUTTONDOWN before the click dismisses the popup.
+func IsPopupOrFlyoutOpenLockFree(downTop HWND) bool {
+	const (
+		guiInMenuMode     = 0x0004
+		guiSystemMenuMode = 0x0008
+		guiPopupMenuMode  = 0x0010
+	)
+	gti := guiThreadInfo{Size: uint32(unsafe.Sizeof(guiThreadInfo{}))}
+	if boolCall(procGetGUIThreadInfo, 0, uintptr(unsafe.Pointer(&gti))) {
+		if gti.Flags&(guiInMenuMode|guiSystemMenuMode|guiPopupMenuMode) != 0 || gti.MenuOwner != 0 {
+			return true
+		}
+	}
+	for _, cls := range []string{
+		"#32768",
+		"TopLevelWindowForOverflowXamlIsland",
+		"NotifyIconOverflowWindow",
+		"Xaml_WindowedPopupClass",
+		"Microsoft.UI.Content.PopupWindowSiteBridge",
+		"ComboLBox",
+	} {
+		if findVisiblePopup(cls) != 0 {
+			return true
+		}
+	}
+	isPopupClass := func(c string) bool {
+		switch c {
+		case "#32768", "ComboLBox", "DropDown", "Xaml_WindowedPopupClass",
+			"Microsoft.UI.Content.PopupWindowSiteBridge",
+			"TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow",
+			"Shell_InputSwitchTopLevelWindow", "MultitaskingViewFrame", "ControlCenterWindow":
+			return true
+		}
+		return false
+	}
+	if downTop != 0 && isPopupClass(ClassName(downTop)) {
+		return true
+	}
+	fg := Foreground()
+	if fg != 0 {
+		for _, h := range []HWND{fg, Root(fg)} {
+			if h == 0 {
+				continue
+			}
+			c := ClassName(h)
+			if isPopupClass(c) || c == "Windows.UI.Core.CoreWindow" || c == "XamlExplorerHostIslandWindow" {
+				if IsWindowVisible(h) && !IsCloaked(h) && !WindowRect(h).Empty() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IsTaskbar reports whether a top-level window is a taskbar: the main
 // one, or that of another display.
 func IsTaskbar(h HWND) bool {
 	c := ClassName(h)
 	return c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"
+}
+
+// TaskbarWindow returns the primary taskbar window handle, if present.
+func TaskbarWindow() HWND {
+	cls, _ := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	r, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(cls)), 0)
+	return HWND(r)
+}
+
+// FocusDesktopShell moves focus off any application window without activating
+// the full-screen Progman window (which can trigger ABN_FULLSCREENAPP on
+// registered AppBars).
+func FocusDesktopShell() {
+	if tb := TaskbarWindow(); tb != 0 && IsWindow(tb) {
+		Activate(tb)
+		return
+	}
+	if shell := ShellWindow(); shell != 0 {
+		Activate(shell)
+	}
+}
+
+// PointOnTaskbar reports whether screen point p lies inside any visible
+// primary or secondary taskbar rectangle, regardless of transparent overlays
+// above it.
+func PointOnTaskbar(p Point) bool {
+	hit := false
+	EnumWindows(func(h HWND) bool {
+		if !IsWindowVisible(h) || IsCloaked(h) {
+			return true
+		}
+		if IsTaskbar(h) && WindowRect(h).Contains(p) {
+			hit = true
+			return false
+		}
+		return true
+	})
+	return hit
+}
+
+// PointHitsPopupOrFlyout reports whether downPt or upPt lies inside a visible
+// popup menu, dropdown, or active foreground Windows shell flyout (Start menu,
+// search, notification center, tray overflow, switcher).
+func PointHitsPopupOrFlyout(downPt, upPt Point) bool {
+	fg := Foreground()
+	fgRoot := Root(fg)
+	hit := false
+	EnumWindows(func(h HWND) bool {
+		if !IsWindowVisible(h) || IsIconic(h) || IsCloaked(h) {
+			return true
+		}
+		if ExStyle(h)&WsExTransparent != 0 {
+			return true
+		}
+		switch ClassName(h) {
+		case "#32768", "ComboLBox", "DropDown", "Xaml_WindowedPopupClass",
+			"Microsoft.UI.Content.PopupWindowSiteBridge":
+			r := WindowRect(h)
+			if r.Contains(downPt) || r.Contains(upPt) {
+				hit = true
+				return false
+			}
+		case "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+			"TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
+			"MultitaskingViewFrame", "ControlCenterWindow":
+			if h == fg || h == fgRoot {
+				r := WindowRect(h)
+				if r.Contains(downPt) || r.Contains(upPt) {
+					hit = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return hit
 }
 
 // TaskbarLight reports whether the taskbar is light, as the theme of

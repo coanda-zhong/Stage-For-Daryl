@@ -163,17 +163,36 @@ type Strings struct {
 
 	HideInactive, HideInactiveDesc                        string
 	ClickDesktop, ClickDesktopDesc, ClickDesktopNeedsHide string
+	ClickDesktopRestore, ClickDesktopRestoreDesc          string
+	ClickDesktopMode, ClickDesktopModeDesc                string
+	ClickSingle, ClickDouble                              string
+	IncludeMinimized, IncludeMinimizedDesc                string
 	// MinimizeToStrip names what minimizing a window on the stage does,
 	// which MinimizeToStripDesc explains.
-	MinimizeToStrip, MinimizeToStripDesc             string
-	Animation, Quality, QualityDesc                  string
-	Low, LowDesc, Medium, MediumDesc, High, HighDesc string
+	MinimizeToStrip, MinimizeToStripDesc               string
+	MinimizeReturnPrevious, MinimizeReturnPreviousDesc string
+	Animation, Quality, QualityDesc                   string
+	Low, LowSub, LowDesc                              string
+	Medium, MediumSub, MediumDesc                     string
+	High, HighSub, HighDesc                           string
 	// LightFlights names flying windows at a lower resolution, which
 	// LightFlightsDesc explains.
-	LightFlights, LightFlightsDesc string
+	LightFlights, LightFlightsDesc                               string
+	PreviewRefresh, PreviewRefreshDesc                           string
+	PreviewOnDemand, PreviewOnDemandSub, PreviewOnDemandDesc     string
+	Preview5s, Preview5sSub, Preview5sDesc                       string
+	Preview2s, Preview2sSub, Preview2sDesc                       string
 	// FlightSpeed names how fast windows fly between the cards and the
 	// stage, which FlightSpeedDesc explains.
 	FlightSpeed, FlightSpeedDesc string
+	// GPU rendering toggle and active renderer description.
+	GPURender, GPURenderDesc                         string
+	GPUAuto, GPUAutoDesc, GPUOn, GPUOnDesc           string
+	GPUOff, GPUOffDesc                               string
+	Renderer, RendererDesc                           string
+	RendererGPU                                      string // %s: GPU adapter name
+	RendererSoftware, RendererUnknown                string
+	RestartRequired                                  string
 	// SplitWindows gives each window of an app a card of its own.
 	// KeepTogether lists the apps whose windows share one all the same,
 	// and KeepTogetherLabel turns that on for an app on the cards' menus.
@@ -194,7 +213,10 @@ type Strings struct {
 	// AppName is the app as the about pane and the tray tooltip name it, in
 	// the words each language uses for the feature macOS calls Stage
 	// Manager: 台前调度, 幕前調度, ステージマネージャ.
-	AppName       string
+	AppName           string
+	AboutSubtitle     string
+	AboutCredits      string
+	OpenSourceLicense string
 	Tagline       string
 	Version       string // %s: the version running, as "Local version %s"
 	LatestVersion string // %s: the newest published version
@@ -230,7 +252,8 @@ type Strings struct {
 	BringToFront, SendToStrip string
 	// MarkPrevious names the dashed outline on the card of the stage last
 	// left, which MarkPreviousDesc explains.
-	MarkPrevious, MarkPreviousDesc string
+	MarkPrevious, MarkPreviousDesc       string
+	ShowCloseButton, ShowCloseButtonDesc string
 	// AllStages names the strip listing the stage's own card as well, which
 	// keeps the cards in their places; its card shows with the Opacity above
 	// and Grayscale.

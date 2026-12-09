@@ -158,6 +158,17 @@ func (a *App) start(r *switchRequest) {
 			hs = append(hs, w.HWND)
 		}
 	}
+	for _, w := range arriving {
+		if w.Iconic {
+			continue
+		}
+		if _, aloft := air[w.HWND]; aloft {
+			continue
+		}
+		if a.media.needsFlightCapture(w.HWND) && !slices.Contains(hs, w.HWND) {
+			hs = append(hs, w.HWND)
+		}
+	}
 	sw.lap("sort")
 	sw.report("switch: starting")
 	// Each leaving window gets a fresh still to fly into its card with.
@@ -263,6 +274,10 @@ func (h *handover) takeOff() {
 		h.early = true
 		ok := winapi.Activate(h.focus)
 		debugf("activate early %x ok=%v fg=%x", h.focus, ok, winapi.Foreground())
+	} else if len(h.arriving) == 0 && !h.activate {
+		if fg := catalog.RootOwner(winapi.Foreground()); h.a.park.IsParked(fg) {
+			winapi.FocusDesktopShell()
+		}
 	}
 }
 
@@ -482,6 +497,8 @@ func (a *App) request(act action, d *display, s *set) {
 
 // pick puts the apps of a card on the stage, in place of those there.
 func (a *App) pick(d *display, s *set) {
+	a.desktopHoldUntil = time.Time{}
+	a.minimizeGuardUntil = time.Time{}
 	a.switchStage(d, s.names(), s.front().HWND, true, false)
 }
 
@@ -499,6 +516,8 @@ func (a *App) requestOverview(d *display) {
 // Shift-clicking it does, to the stage as it will be once the switch
 // running is done.
 func (a *App) join(d *display, s *set) {
+	a.desktopHoldUntil = time.Time{}
+	a.minimizeGuardUntil = time.Time{}
 	next := append(a.heading(d), s.names()...)
 	a.switchStage(d, next, s.front().HWND, true, false)
 }

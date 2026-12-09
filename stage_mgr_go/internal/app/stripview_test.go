@@ -347,13 +347,26 @@ func TestMarksPreviousStage(t *testing.T) {
 	}
 }
 
-// While the pointer is on a card, a button at its front window's top right
-// turns red under the pointer and closes the card's windows, rather than
-// the card taking the click.
+// While ShowCloseButton is off (the default), hovering a card shows no close
+// button; when on, a button at its front window's top right turns red under
+// the pointer and closes the card's windows, rather than the card taking the
+// click.
 func TestCardCloseButton(t *testing.T) {
 	s, got, tt := testStrip(t)
 	tt.Move(center(s.d.layout.cards[0]))
 	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Frame()
+	if _, ok := tt.Find(s.a.tr().CloseWindow); ok {
+		t.Fatal("close button showed while ShowCloseButton is off")
+	}
+	s.a.settings.ShowCloseButton = true
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	tt.Frame()
+	if _, ok := tt.Find(s.a.tr().CloseWindow); ok {
+		t.Fatal("close button showed before hover delay elapsed")
+	}
 	tt.Advance(time.Second)
 	tt.Frame()
 	r, ok := tt.Find(s.a.tr().CloseWindow)

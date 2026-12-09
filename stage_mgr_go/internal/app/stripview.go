@@ -31,10 +31,14 @@ type cardState struct {
 	// display's strip was let go, for it to settle into its slot from
 	// there rather than come in from the edge.
 	arrive winapi.Rect
-	// over is whether the pointer was on the card in the last frame, and
-	// shook when the stage's card was last shaken (shakeGap).
-	over  bool
-	shook time.Time
+	// over is whether the pointer was on the card in the last frame,
+	// hoverAt when continuous hover began (for delaying the close button),
+	// closeShown whether the close button has already revealed during this
+	// hover, and shook when the stage's card was last shaken (shakeGap).
+	over       bool
+	hoverAt    time.Time
+	closeShown bool
+	shook      time.Time
 }
 
 type follow int8
@@ -86,6 +90,10 @@ var (
 		Enter:     &ui.Motion{X: -36, Scale: 0.86},
 	}
 	fadeQuick = ui.Animation{Duration: 160 * time.Millisecond}
+	// closeHoverDelay requires the pointer to rest on a card or stage-list
+	// tile before revealing and enabling its close button, preventing
+	// accidental closes when quickly clicking a card to switch windows.
+	closeHoverDelay = 450 * time.Millisecond
 	// ghostFade is how long the card of the apps on the stage takes to become
 	// a ghost, or back to a card: as long as the windows take to leave it.
 	ghostFade = ui.Animation{Duration: 320 * time.Millisecond}
@@ -508,9 +516,9 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 	// which the user is in; held and moved, it is a card like the others.
 	live := hovered && (!g.staged || st.dragging)
 	if live && !st.dragging {
-		// A switch may follow: take the pictures its flights need now, at
-		// the size the card cannot show.
-		a.media.preview(g.windows)
+		// A switch may follow: take the pictures its flights need now at the
+		// configured animation quality, updating the card too if stale.
+		a.media.preview(g.windows, a.redraw)
 	}
 	tilt, hoverTilt := cardTilts(a.settings.Tilt)
 	if live {
@@ -669,13 +677,36 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 				for i := len(stack) - 1; i >= 0; i-- {
 					s.windowStill(c, g, i, stack[i], gray)
 				}
-				// While the pointer is on the card, a button on the top right
-				// corner of its front window, half out of it, closes the card's
-				// windows, every one of a set of several, as its menu's last
-				// item does: out there, it hides little of the window. It is
-				// drawn with the windows, so it turns and lifts as they do.
-				closing := el.AnimateTo("close", b2f(live && !st.dragging), fadeQuick)
-				if closing > 0 {
+				// While the pointer rests on the card for at least closeHoverDelay,
+				// a button on the top right corner of its front window, half out of
+				// it, closes the card's windows. Before the delay elapses, clicks
+				// pass straight to the card so fast window switches never misclick ×.
+				wantClose := false
+				if !a.settings.ShowCloseButton {
+					st.closeShown = false
+				}
+				if a.settings.ShowCloseButton && live && !st.dragging {
+					if st.closeShown {
+						wantClose = true
+					} else {
+						if st.hoverAt.IsZero() {
+							st.hoverAt = c.Now()
+						}
+						if rem := closeHoverDelay - c.Now().Sub(st.hoverAt); rem <= 0 {
+							st.closeShown = true
+							wantClose = true
+						} else {
+							c.After(rem)
+						}
+					}
+				} else {
+					st.hoverAt = time.Time{}
+				}
+				closing := el.AnimateTo("close", b2f(wantClose), fadeQuick)
+				if closing == 0 && !wantClose {
+					st.closeShown = false
+				}
+				if wantClose || closing > 0 {
 					f := stack[0]
 					label := a.tr().CloseWindow
 					if len(g.windows) > 1 {

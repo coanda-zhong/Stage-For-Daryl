@@ -16,39 +16,40 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-// cardStillHeight is the most pixels a card needs of a window's height.
-const cardStillHeight = 640
+// cardStillHeight is the most pixels a card needs of a window's height, and
+// liveCardHeight is the lighter height used for periodic background card refreshes.
+const (
+	cardStillHeight = 640
+	liveCardHeight  = 440
+)
 
-// flyBudgets bound the memory the stills flights draw take, by quality: a
-// window on a 5K display is some 59 MB at the size it shows, and one of
-// those per app would add up. The stills used longest ago fall back to
-// their card's and fly to the stage less sharp. Low keeps two such stills,
-// medium six and high some seventeen.
+// flyBudgets bound the memory the stills flights draw take, by quality.
 var flyBudgets = map[settings.Quality]int{
 	settings.Low:    128 << 20,
 	settings.Medium: 384 << 20,
 	settings.High:   1 << 30,
 }
 
-// stillHeight is how tall a window's still is: the height the window shows
-// at, so that a flight to the stage is as sharp as the window it stands in
-// for. Smaller stills blur as a flight grows them, which reads as the
-// window sharpening when it lands.
-//
-// Light, it is the height the window shows at in DIPs instead, as on a
-// display at 100% (settings.LightFlights).
-func stillHeight(h winapi.HWND, light bool) int {
+// stillHeight is how tall a window's flight still is for the chosen quality:
+// 640P for Low, up to 1080P for Medium, and full native monitor pixels for High.
+// When light is true on a HiDPI display (>100% scale), it scales down to DIPs.
+func stillHeight(h winapi.HWND, q settings.Quality, light bool) int {
+	if q == settings.Low {
+		return cardStillHeight
+	}
 	height := 0
 	if r := winapi.FrameBounds(h); r.H() > 0 {
 		height = int(r.H())
 	}
-	// A window cannot show bigger than its display.
 	mon := winapi.MonitorInfo(winapi.MonitorFromWindow(h))
 	if mon.Monitor.H() > 0 {
 		height = min(height, int(mon.Monitor.H()))
 	}
 	if scale := mon.Scale(); light && scale > 1 {
 		height = max(int(float64(height)/scale), cardStillHeight)
+	}
+	if q == settings.Medium && height > 1080 {
+		height = 1080
 	}
 	if height <= 0 {
 		height = cardStillHeight
@@ -57,14 +58,16 @@ func stillHeight(h winapi.HWND, light bool) int {
 }
 
 // still is a picture of a window, taken when it last showed: one the size
-// its card draws, and one the size the window shows at, which a flight to
-// the stage draws it at.
+// its card draws, and one the size the window flies at.
 type still struct {
 	card *ui.Bitmap
 	fly  *ui.Bitmap // the same as card while the window is a card's size
 	// flyBytes is what fly takes in memory, counted only while it is a
 	// picture of its own.
 	flyBytes int
+	// flyDirty marks that card was refreshed by a lightweight background poll
+	// and fly should be re-captured at full animation quality before flying.
+	flyDirty bool
 	at       time.Time
 }
 
@@ -80,8 +83,9 @@ type media struct {
 	shoot    func(h winapi.HWND, maxHeight int) *image.RGBA
 	flyBytes int // what all the flight pictures take, against budget
 	budget   int
-	// full takes every still at the size the window shows, so that windows
-	// fly out of the stage as sharp as they fly in.
+	quality  settings.Quality
+	// full takes every still above 640P (1080P or Native), so that windows
+	// fly out of and into the stage at the configured animation quality.
 	full bool
 	// light takes the stills windows fly with at the size they show in
 	// DIPs (settings.LightFlights).
@@ -108,6 +112,7 @@ func newMedia() *media {
 // are taken again.
 func (m *media) apply(s settings.Settings) {
 	q := s.Normalize().Quality
+	m.quality = q
 	m.budget = flyBudgets[q]
 	m.full = q == settings.Medium || q == settings.High
 	m.light = s.LightFlights
@@ -116,28 +121,53 @@ func (m *media) apply(s settings.Settings) {
 
 func (m *media) still(h winapi.HWND) *still { return m.stills[h] }
 
-// preview takes the stills of the windows of a card the pointer rests on,
-// at the size the windows show: a switch may follow, and a flight is only
-// as sharp as the picture it draws. It runs while the pointer is on the
-// card, so it costs nothing on the way of a click.
-func (m *media) preview(ws []catalog.Window) {
+// needsFlightCapture reports whether window h lacks an up-to-date flight bitmap
+// matching the current animation quality.
+func (m *media) needsFlightCapture(h winapi.HWND) bool {
+	st := m.stills[h]
+	if st == nil {
+		return true
+	}
+	if st.flyDirty {
+		return true
+	}
+	return m.full && (st.fly == nil || st.fly == st.card)
+}
+
+// preview takes fresh stills of the windows of a card the pointer rests on,
+// aligned with the configured switch animation quality (640P / 1080P / Native),
+// updating both the card thumbnail and the flight bitmap before a click lands.
+func (m *media) preview(ws []catalog.Window, redraw func()) {
 	var hs []winapi.HWND
 	for _, w := range ws {
-		if st := m.stills[w.HWND]; st != nil && st.fly != nil && st.fly != st.card {
+		if w.Iconic {
+			continue
+		}
+		st := m.stills[w.HWND]
+		needQuality := m.needsFlightCapture(w.HWND)
+		staleOnHover := st != nil && time.Since(st.at) > 2*time.Second && time.Since(m.tried[w.HWND]) > 2*time.Second
+		if !needQuality && !staleOnHover {
+			continue
+		}
+		if time.Since(m.tried[w.HWND]) < 1200*time.Millisecond {
 			continue
 		}
 		hs = append(hs, w.HWND)
 	}
-	m.capture(hs, true, 2*time.Second, nil)
+	if len(hs) == 0 {
+		return
+	}
+	m.capture(hs, m.full, 2*time.Second, redraw)
 }
 
 // shot is a capture on its way to the main thread: the picture the window
 // shows and the smaller one its card draws, which is the same picture while
 // the window is a card's size.
 type shot struct {
-	h    winapi.HWND
-	img  *image.RGBA
-	card *image.RGBA
+	h        winapi.HWND
+	img      *image.RGBA
+	card     *image.RGBA
+	cardOnly bool
 }
 
 // capture takes stills of windows on goroutines and calls done on the main
@@ -161,10 +191,13 @@ func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done
 	}
 	// Read here: the goroutines must not touch the media.
 	full = full || m.full
-	light, shoot := m.light, m.shoot
+	quality, light, shoot := m.quality, m.light, m.shoot
+	if full && quality == settings.Low {
+		quality = settings.Medium
+	}
 	// Some apps flash when asked to draw themselves: a capture nobody
 	// expected is worth seeing in the log.
-	debugf("capture %x full=%v", hs, full)
+	debugf("capture %x full=%v quality=%s", hs, full, quality)
 	var mu sync.Mutex
 	var got []shot
 	var wg sync.WaitGroup
@@ -177,7 +210,7 @@ func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done
 			m.sem <- struct{}{}
 			height := cardStillHeight
 			if full {
-				height = stillHeight(h, light)
+				height = stillHeight(h, quality, light)
 			}
 			img := shoot(h, height)
 			<-m.sem
@@ -186,7 +219,7 @@ func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done
 				card = shrink(img, cardStillHeight)
 			}
 			mu.Lock()
-			got = append(got, shot{h, img, card})
+			got = append(got, shot{h: h, img: img, card: card})
 			mu.Unlock()
 		}()
 	}
@@ -218,6 +251,49 @@ func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done
 	}()
 }
 
+// captureCard refreshes sidebar card thumbnails directly at liveCardHeight in
+// GDI without allocating full-resolution 1080p/4K bitmaps, marking flyDirty so
+// hovering or switching upgrades the flight image to the configured quality.
+func (m *media) captureCard(hs []winapi.HWND, done func()) {
+	hs = slices.DeleteFunc(slices.Clone(hs), func(h winapi.HWND) bool { return m.pending[h] || winapi.IsHung(h) })
+	if len(hs) == 0 {
+		if done != nil {
+			done()
+		}
+		return
+	}
+	shoot := m.shoot
+	var mu sync.Mutex
+	var got []shot
+	var wg sync.WaitGroup
+	for _, h := range hs {
+		m.pending[h] = true
+		m.tried[h] = time.Now()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.sem <- struct{}{}
+			img := shoot(h, liveCardHeight)
+			<-m.sem
+			mu.Lock()
+			got = append(got, shot{h: h, img: img, card: img, cardOnly: true})
+			mu.Unlock()
+		}()
+	}
+	go func() {
+		wg.Wait()
+		mu.Lock()
+		all := got
+		mu.Unlock()
+		post(func() {
+			m.take(all)
+			if done != nil {
+				done()
+			}
+		})
+	}()
+}
+
 // take keeps captured pictures as bitmaps. Main thread.
 func (m *media) take(shots []shot) {
 	for _, s := range shots {
@@ -238,12 +314,14 @@ func (m *media) take(shots []shot) {
 			st.fly = nil
 		}
 		put(&st.card, s.card)
-		if s.card == s.img {
+		if s.cardOnly || s.card == s.img {
 			st.fly = st.card
+			st.flyDirty = s.cardOnly && m.full
 		} else {
 			put(&st.fly, s.img)
 			w, h := st.fly.Size()
 			st.flyBytes = w * h * 4
+			st.flyDirty = false
 		}
 		m.flyBytes += st.flyBytes
 		st.at = time.Now()

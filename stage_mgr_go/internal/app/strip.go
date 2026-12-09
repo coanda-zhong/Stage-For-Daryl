@@ -25,9 +25,12 @@ type strip struct {
 	hwnd winapi.HWND
 	bar  winapi.AppBar
 
-	rect    winapi.Rect // where the window is
-	placed  bool        // the side rect is on: true on the right
-	scale   float64     // the display's scale factor
+	rect     winapi.Rect // where the window is
+	placed   bool        // the side rect is on: true on the right
+	barMon   winapi.Rect // last monitor reserved by AppBar
+	barWidth int32       // last physical width reserved by AppBar
+	barRight bool        // last edge reserved by AppBar
+	scale    float64     // the display's scale factor
 	visible bool        // the window shows
 	shown   bool        // the strip is in (a floating strip slides out)
 	// away reports that a floating strip has slid all the way out and
@@ -126,12 +129,18 @@ func (s *strip) place() {
 	width := int32(math.Round(s.a.settings.Width * s.scale))
 	var r winapi.Rect
 	if s.a.settings.Mode == settings.Fixed {
-		s.lastBar = time.Now()
-		r = s.bar.Reserve(mon.Monitor, width, right)
+		if !s.bar.Registered() || s.barMon != mon.Monitor || s.barWidth != width || s.barRight != right {
+			s.lastBar = time.Now()
+			r = s.bar.Reserve(mon.Monitor, width, right)
+			s.barMon, s.barWidth, s.barRight = mon.Monitor, width, right
+		} else {
+			r = s.rect
+		}
 		s.shown = true
 	} else {
 		if s.bar.Registered() {
 			s.bar.Remove()
+			s.barMon, s.barWidth, s.barRight = winapi.Rect{}, 0, false
 			mon = winapi.MonitorInfo(s.d.mon.Handle)
 		}
 		r = winapi.Rect{Left: mon.Work.Left, Top: mon.Work.Top, Right: mon.Work.Left + width, Bottom: mon.Work.Bottom}
@@ -172,6 +181,7 @@ func (s *strip) message(msg uint32, wParam, lParam uintptr) (uintptr, bool) {
 		// broadcast even while a floating strip is hidden.
 		debugf("strip %s: Explorer restarted, reserving the band again", s.d.mon.Device)
 		s.bar.Forget()
+		s.barMon, s.barWidth, s.barRight = winapi.Rect{}, 0, false
 		s.fullScreen = false
 		post(func() {
 			if !s.a.quitting && s.d.strip == s {
@@ -187,9 +197,11 @@ func (s *strip) message(msg uint32, wParam, lParam uintptr) (uintptr, bool) {
 	case winapi.AbnPosChanged:
 		// Only a real change of the taskbar or another bar needs a new
 		// reservation; reserving on every notice makes the shell move the
-		// taskbar around again.
+		// taskbar around again. Reset barMon so place() re-runs ABM_QUERYPOS
+		// and ABM_SETPOS as Windows Shell requires.
 		if s.a.settings.Mode == settings.Fixed && time.Since(s.lastBar) > 500*time.Millisecond {
 			s.lastBar = time.Now()
+			s.barMon = winapi.Rect{}
 			post(func() {
 				if !s.a.quitting && s.d.strip == s {
 					s.place()
@@ -197,8 +209,15 @@ func (s *strip) message(msg uint32, wParam, lParam uintptr) (uintptr, bool) {
 			})
 		}
 	case winapi.AbnFullScreenApp:
-		// App bars step behind videos and games in full screen.
-		s.fullScreen = lParam != 0
+		// App bars step behind videos and games in full screen, never behind
+		// the desktop wallpaper or taskbar.
+		full := lParam != 0
+		if full {
+			if fg := winapi.Foreground(); fg == 0 || winapi.IsDesktopWindow(fg) || winapi.IsTaskbar(fg) {
+				full = false
+			}
+		}
+		s.fullScreen = full
 		post(s.applyBounds)
 	}
 	return 0, true

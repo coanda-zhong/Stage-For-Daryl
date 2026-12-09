@@ -39,6 +39,8 @@ type lineup struct {
 	tints    map[winapi.HWND]lineTint
 	sampling bool
 	wake     *time.Timer
+	hoverH   winapi.HWND
+	hoverAt  time.Time
 }
 
 // lineTint is the background and the edge of the tile of a window, of the
@@ -84,7 +86,12 @@ func (s *strip) stageWindows() []catalog.Window {
 	}
 	var out []catalog.Window
 	for _, g := range s.d.onStage {
-		ws := slices.Clone(g.windows)
+		var ws []catalog.Window
+		for _, w := range g.windows {
+			if !w.Iconic {
+				ws = append(ws, w)
+			}
+		}
 		slices.SortStableFunc(ws, func(x, y catalog.Window) int {
 			px, okx := pos[x.HWND]
 			py, oky := pos[y.HWND]
@@ -259,8 +266,23 @@ func (s *strip) lineTile(c *ui.Context, w catalog.Window, name string, i, n int,
 		place := fmt.Sprintf("%d/%d", i+1, n)
 		placeW := float32(8 + 6*len(place))
 		row := r.W - 2*lineupInset - 2
+		showClose := false
+		if a.settings.ShowCloseButton && hovered {
+			if s.line.hoverH != w.HWND {
+				s.line.hoverH = w.HWND
+				s.line.hoverAt = c.Now()
+			}
+			if rem := closeHoverDelay - c.Now().Sub(s.line.hoverAt); rem <= 0 {
+				showClose = true
+			} else {
+				c.After(rem)
+			}
+		} else if s.line.hoverH == w.HWND {
+			s.line.hoverH = 0
+			s.line.hoverAt = time.Time{}
+		}
 		titleW := row - placeW - 5
-		if hovered {
+		if showClose {
 			titleW -= lineupCloseSize + 5
 		}
 		ui.Row(c).Absolute().Left(lineupInset+1).Top(0).Size(row, lineupCaption).
@@ -275,7 +297,7 @@ func (s *strip) lineTile(c *ui.Context, w catalog.Window, name string, i, n int,
 				t.Bold()
 			}
 		})
-		if hovered {
+		if showClose {
 			b := closeButton(c, lineupCloseSize, ui.RGBA(255, 255, 255, 0.12), tr.CloseWindow, func() { a.request(actClose, d, one()) })
 			b.Absolute().Left(r.W - lineupInset - 1 - lineupCloseSize).Top((lineupCaption - lineupCloseSize) / 2)
 		}
@@ -320,7 +342,7 @@ func closeButton(c *ui.Context, size float32, rest ui.Color, tip string, close f
 	b := ui.Box(c.Key("close")).Size(size, size).Radius(size / 2).Cursor(ui.CursorPointer).Label(tip)
 	hot := b.AnimateTo("hot", b2f(b.Hovered()), fadeQuick)
 	b.Background(rest.Mix(ui.RGBA(232, 17, 35, 0.95), hot))
-	if b.Clicked() {
+	if b.Clicked() && close != nil {
 		close()
 	}
 	b.Draw(func(p *ui.Painter, r ui.Rect) {

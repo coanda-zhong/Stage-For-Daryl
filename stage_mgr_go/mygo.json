@@ -1,8 +1,8 @@
 {
-  "name": "StageManagerForWindows",
-  "identifier": "io.github.e1roy.stagemanagerforwindows",
+  "name": "Stage For Daryl",
+  "identifier": "io.github.daryl.stagefordaryl",
   "version": "0.2.23",
-  "copyright": "Copyright (c) 2026 Stage Manager for Windows contributors",
+  "copyright": "Copyright (c) 2026 Stage For Daryl",
   "icon": "resources/icon.png",
   "out": "build"
 }

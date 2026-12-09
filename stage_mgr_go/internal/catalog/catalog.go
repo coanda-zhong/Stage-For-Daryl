@@ -26,9 +26,12 @@ type Window struct {
 	Exe     string
 	PID     uint32
 	// Rect is the window rectangle, invisible resize borders included,
-	// and Frame the visible frame DWM draws.
+	// and Frame the visible frame DWM draws. For minimized windows, both
+	// hold the restored screen rectangle.
 	Rect, Frame winapi.Rect
 	Foreground  bool
+	// Iconic reports that the window is minimized to the taskbar.
+	Iconic bool
 	// Z is where the window is in the z-order among those listed with it,
 	// 0 in front.
 	Z int
@@ -88,6 +91,13 @@ type Catalog struct {
 	// Splits, when set, tells by its executable whether each window of an
 	// app goes on and off the stage on its own.
 	Splits func(exe string) bool
+	// IncludeMinimized, when set and returning true, keeps minimized windows
+	// in Windows() with Iconic=true and their restored rectangle.
+	IncludeMinimized func() bool
+	// IconicOverride, when set, masks a window that is temporarily restored
+	// off-screen for thumbnail warmup so Windows() still treats it as Iconic at
+	// its original restored rectangle and Movable() skips it.
+	IconicOverride func(h winapi.HWND) (winapi.Rect, bool)
 }
 
 // New returns a catalog. STAGEMANAGER_APP_FILTER, a comma-separated list of
@@ -170,9 +180,15 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 	if !winapi.IsWindowVisible(h) || winapi.Root(h) != h {
 		return Window{}, false
 	}
-	// A minimized window belongs to the taskbar: leaving it out keeps an
-	// app the user minimized off the strip as well as off the stage.
-	if winapi.IsIconic(h) {
+	var overrideRect winapi.Rect
+	var overridden bool
+	if c.IconicOverride != nil {
+		overrideRect, overridden = c.IconicOverride(h)
+	}
+	iconic := overridden || winapi.IsIconic(h)
+	// Minimized windows stay out unless IncludeMinimized asks for them, and
+	// never count in Movable (floating=true) so offscreen rescue ignores them.
+	if iconic && (floating || c.IncludeMinimized == nil || !c.IncludeMinimized()) {
 		return Window{}, false
 	}
 	pid, _ := winapi.ProcessID(h)
@@ -204,10 +220,22 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 	if title == "" {
 		return Window{}, false
 	}
-	w := Window{HWND: h, Title: title, Foreground: h == fg}
-	w.Rect, w.Frame = winapi.WindowRect(h), winapi.FrameBounds(h)
-	if w.Frame.W() < 40 || w.Frame.H() < 30 {
-		return Window{}, false
+	w := Window{HWND: h, Title: title, Foreground: h == fg, Iconic: iconic}
+	if iconic {
+		r := overrideRect
+		ok := overridden
+		if !overridden {
+			r, _, ok = winapi.RestoredRect(h)
+		}
+		if !ok || r.W() < 40 || r.H() < 30 {
+			return Window{}, false
+		}
+		w.Rect, w.Frame = r, r
+	} else {
+		w.Rect, w.Frame = winapi.WindowRect(h), winapi.FrameBounds(h)
+		if w.Frame.W() < 40 || w.Frame.H() < 30 {
+			return Window{}, false
+		}
 	}
 	id := c.resolve(h, class, pid)
 	if c.filter != nil && !c.filter[settings.ExeName(id.exe)] {

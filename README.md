@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="stage_mgr_go/resources/icon.png" width="128" height="128" alt="Stage Manager for Windows icon">
+  <img src="stage_mgr_go/resources/icon.png" width="128" height="128" alt="Stage For Daryl icon">
 </p>
 
-<h1 align="center">Stage Manager for Windows</h1>
+<h1 align="center">Stage For Daryl</h1>
 
 <p align="center">
-  macOS Stage Manager, on Windows.
+  macOS Stage Manager, on Windows (Daryl customized edition).
 </p>
 
 <p align="center">
@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/e1roy/stage-manager-for-windows/releases"><img src="https://img.shields.io/github/v/release/e1roy/stage-manager-for-windows" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/e1roy/stage-manager-for-windows" alt="MIT License"></a>
+  <a href="https://github.com/coanda-zhong/Stage-For-Daryl/releases"><img src="https://img.shields.io/github/v/release/coanda-zhong/Stage-For-Daryl" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/coanda-zhong/Stage-For-Daryl" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4" alt="Windows 10/11">
 </p>
 
@@ -27,6 +27,14 @@ https://github.com/user-attachments/assets/d7c72abf-a951-44b9-9254-7b855a17b556
 ## What it does
 
 Only the app you're using stays on the desktop. Everything else shrinks into cards along the left edge. Click a card to switch to it.
+
+## Stage For Daryl Enhancements
+
+- **macOS-style Blank Desktop Click Clear & Restore**: Click blank desktop space to tuck the current stage away; click again to restore the last stage (or previous stage if the last window was closed), with single-click / double-click trigger modes.
+- **Universal Tray, Menu & Floating Drawer Protection (Local + Remote Control)**: Detects tray overflow flyouts (`^`), context menus, dropdowns, clipboard drawers (`ClipboardWin`, `Win+V`), and floating launchers so clicking outside only dismisses the popup without toggling stage windows; works identically under remote-control software.
+- **Minimized Windows Kept in Strip & Silent Thumbnail Warmup**: Minimized windows stay listed in the sidebar and warm up real preview thumbnails off-screen with zero flash or focus steal.
+- **Intuitive Flight Quality & On-Demand Preview**: Clear `640P` / `1080P` (default) / `Native` flight quality tiers with inline descriptions and aligned hover prefetch, plus `On demand` (0 idle polling) / `5s` / `2s` strip preview refresh modes.
+- **450ms Delayed Close Button & Extra Controls**: Optional close button with a `450ms` continuous hover delay to prevent misclicks, optional return-to-previous-window on minimize/close, GPU/CPU renderer toggle, drift prevention, and isolated `%LOCALAPPDATA%\Stage For Daryl` storage.
 
 ## Features
 
@@ -50,7 +58,7 @@ Only the app you're using stays on the desktop. Everything else shrinks into car
 
 ## Install
 
-Grab the installer from [Releases](https://github.com/e1roy/stage-manager-for-windows/releases/latest) and run it. No admin rights needed.
+Grab the installer or portable executable from [Releases](https://github.com/coanda-zhong/Stage-For-Daryl/releases/latest) and run it. No admin rights needed.
 
 > [!NOTE]
 > The installer isn't signed, so Windows may warn about an unknown publisher. Click "Run anyway".
@@ -80,12 +88,12 @@ Works on Windows 10 and 11 (64-bit).
 Requires Go 1.27.3 or newer:
 
 ```powershell
-git clone git@github.com:e1roy/stage-manager-for-windows.git
-cd stage-manager-for-windows\stage_mgr_go
+git clone https://github.com/coanda-zhong/Stage-For-Daryl.git
+cd Stage-For-Daryl\stage_mgr_go
 go run .
 ```
 
-See [stage_mgr_go/README.md](stage_mgr_go/README.md) for building and running it safely, and [docs/CODEMAP.md](docs/CODEMAP.md) for where each behavior lives. [Issues](https://github.com/e1roy/stage-manager-for-windows/issues) and PRs welcome.
+See [stage_mgr_go/README.md](stage_mgr_go/README.md) for building and running it safely, and [docs/CODEMAP.md](docs/CODEMAP.md) for where each behavior lives. [Issues](https://github.com/coanda-zhong/Stage-For-Daryl/issues) and PRs welcome.
 
 ## Other
 
@@ -93,4 +101,4 @@ No data collection. The only network access is checking GitHub for new releases,
 
 ## Acknowledgements
 
-This project is forked from [renkai9418/stage-bar](https://github.com/renkai9418/stage-bar). Thanks to [@renkai9418](https://github.com/renkai9418) for the original work.
+Customized from [e1roy/stage-manager-for-windows](https://github.com/e1roy/stage-manager-for-windows) and [renkai9418/stage-bar](https://github.com/renkai9418/stage-bar). Thanks to [@e1roy](https://github.com/e1roy) and [@renkai9418](https://github.com/renkai9418) for their open-source work.

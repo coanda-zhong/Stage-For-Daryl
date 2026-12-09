@@ -13,14 +13,26 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/e1roy/stage_manager_for_windows/internal/app"
+	"github.com/e1roy/stage_manager_for_windows/internal/settings"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 )
 
 //go:embed resources/icon.png
 var icon []byte
 
+func applyGPUEnv(mode settings.GPUMode) {
+	switch mode {
+	case settings.GPUOn:
+		_ = os.Setenv("MYGO_GPU", "1")
+	case settings.GPUOff:
+		_ = os.Setenv("MYGO_GPU", "0")
+	}
+}
+
 func main() {
-	mygo.App.SetName("Stage Manager for Windows")
+	dir := dataDir()
+	applyGPUEnv(settings.NewStore(dir).Load().GPU)
+	mygo.App.SetName("Stage For Daryl")
 	// The version is mygo.json's: mygo build writes it into the
 	// executable's version resource, which the About pane reads back, so
 	// the app cannot show a version its installer does not have. A go run
@@ -38,7 +50,7 @@ func main() {
 
 	var a *app.App
 	mygo.App.WhenReady(func() {
-		a = app.Start(app.Options{DataDir: dataDir(), TrayIcon: icon})
+		a = app.Start(app.Options{DataDir: dir, TrayIcon: icon})
 	})
 	// A second launch opens the settings; "--quit" ends the running
 	// instance instead, which puts every window back, as installers need.
@@ -77,5 +89,5 @@ func dataDir() string {
 	if err != nil {
 		base = os.TempDir()
 	}
-	return filepath.Join(base, "Stage Manager")
+	return filepath.Join(base, "Stage For Daryl")
 }

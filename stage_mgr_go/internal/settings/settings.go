@@ -35,14 +35,25 @@ const (
 type Quality string
 
 const (
-	// Low flies windows out of the stage with their card's still and keeps
-	// few stills at the size windows show.
+	// Low flies windows at 640p card height and bounds flight cache to 128 MB.
 	Low Quality = "low"
-	// Medium flies windows out at the size they show too.
+	// Medium flies windows up to 1080p height and bounds flight cache to 384 MB.
 	Medium Quality = "medium"
-	// High keeps many more stills at the size windows show, so that apps
-	// switched to without a hover over their card still come in sharp.
+	// High flies windows at full native monitor resolution (2K/4K/5K) up to 1 GB.
 	High Quality = "high"
+)
+
+// PreviewMode controls how sidebar card thumbnails are refreshed in the background.
+type PreviewMode string
+
+const (
+	// PreviewOnDemand only captures missing thumbnails (plus hover and switch
+	// updates), doing zero periodic polling while idle.
+	PreviewOnDemand PreviewMode = "ondemand"
+	// Preview5s refreshes visible sidebar cards every ~5 seconds.
+	Preview5s PreviewMode = "5s"
+	// Preview2s refreshes visible sidebar cards every ~2 seconds.
+	Preview2s PreviewMode = "2s"
 )
 
 // Side is the edge of a display its strip keeps to.
@@ -54,6 +65,24 @@ const (
 	// Right mirrors it, for a display whose neighbor is on its left or a
 	// user who reaches for the right.
 	Right Side = "right"
+)
+
+// DesktopClickMode selects whether a single click or a double click on the
+// wallpaper clears the display's desktop.
+type DesktopClickMode string
+
+const (
+	DesktopClickSingle DesktopClickMode = "single"
+	DesktopClickDouble DesktopClickMode = "double"
+)
+
+// GPUMode controls whether MyGo uses hardware GPU rendering or software rendering.
+type GPUMode string
+
+const (
+	GPUAuto GPUMode = "auto"
+	GPUOn   GPUMode = "on"
+	GPUOff  GPUMode = "off"
 )
 
 // Limits of the adjustable values.
@@ -111,14 +140,29 @@ type Settings struct {
 	// HideInactive moves the windows of apps that are not on the stage
 	// off the desktop; otherwise the strip only lists them.
 	HideInactive bool `json:"hideInactive"`
-	// ClickDesktopClears sends the stage to the strip when the wallpaper
-	// is clicked.
+	// ClickDesktopClears sends the stage to the strip (or minimizes visible
+	// windows when HideInactive is off) when blank wallpaper is clicked.
 	ClickDesktopClears bool `json:"clickDesktopClears"`
+	// ClickDesktopRestores brings back the most recent surviving stage when
+	// blank wallpaper is clicked while the desktop is empty, as macOS does.
+	ClickDesktopRestores bool `json:"clickDesktopRestores"`
+	// ClickDesktopMode chooses single-click or double-click on blank wallpaper.
+	ClickDesktopMode DesktopClickMode `json:"clickDesktopMode"`
+	// IncludeMinimized keeps minimized application windows listed in the
+	// sidebar so clicking their card restores them.
+	IncludeMinimized bool `json:"includeMinimized"`
+	// ShowCloseButton shows the hover close button on sidebar cards and the
+	// stage window list.
+	ShowCloseButton bool `json:"showCloseButton"`
+	// GPU controls MyGo's renderer mode (auto, on, off), applied on launch.
+	GPU GPUMode `json:"gpu"`
 	// MinimizeToStrip sends the set on the stage to the strip when one of
-	// its windows is minimized, and brings back the stage before it. Off, the
-	// window goes to the taskbar as in Windows, and the stage before comes
-	// back only when no other window is left on the stage.
+	// its windows is minimized.
 	MinimizeToStrip bool `json:"minimizeToStrip"`
+	// MinimizeReturnPrevious automatically brings back the previous stage
+	// after manually minimizing the stage's window(s). Off by default so
+	// minimizing reveals the desktop cleanly instead of popping another app.
+	MinimizeReturnPrevious bool `json:"minimizeReturnPrevious"`
 	// IconScale sizes the app icons on the cards.
 	IconScale float64 `json:"iconScale"`
 	// Spacing is the gap between the cards of a strip, in DIPs at their
@@ -164,6 +208,8 @@ type Settings struct {
 	// little on the way; the window is sharp once it lands. It is on
 	// unless turned off, settings from before it included.
 	LightFlights bool `json:"lightFlights"`
+	// PreviewMode controls sidebar thumbnail refresh strategy (ondemand, 5s, 2s).
+	PreviewMode PreviewMode `json:"previewMode"`
 	// CheckUpdates asks GitHub now and then for a newer release, which a
 	// red dot on the tray icon and on the about pane tells. It is on
 	// unless turned off, settings from before it included.
@@ -242,8 +288,13 @@ func Default() Settings {
 		Mode:               Fixed,
 		FlightSpeed:        1,
 		Width:              200,
-		HideInactive:       true,
-		ClickDesktopClears: true,
+		HideInactive:         true,
+		ClickDesktopClears:   true,
+		ClickDesktopRestores: true,
+		ClickDesktopMode:     DesktopClickSingle,
+		IncludeMinimized:   true,
+		ShowCloseButton:    false,
+		GPU:                GPUAuto,
 		IconScale:          1,
 		Spacing:            20,
 		Tilt:               DefaultTilt,
@@ -255,9 +306,10 @@ func Default() Settings {
 		CornerWidth:        MinCornerWidth,
 		WinTab:             true,
 		Accent:             AccentDefault,
-		Quality:            Low,
-		LightFlights:       true,
-		CheckUpdates:       true,
+		Quality:              Medium,
+		LightFlights:         true,
+		PreviewMode:          PreviewOnDemand,
+		CheckUpdates:         false,
 		StageList:          true,
 		MarkPrevious:       true,
 		StagedOpacity:      0.4,
@@ -348,7 +400,16 @@ func (s Settings) Normalize() Settings {
 		s.Language = i18n.Auto
 	}
 	if s.Quality != Low && s.Quality != Medium && s.Quality != High {
-		s.Quality = Low
+		s.Quality = Medium
+	}
+	if s.PreviewMode != PreviewOnDemand && s.PreviewMode != Preview5s && s.PreviewMode != Preview2s {
+		s.PreviewMode = PreviewOnDemand
+	}
+	if s.ClickDesktopMode != DesktopClickSingle && s.ClickDesktopMode != DesktopClickDouble {
+		s.ClickDesktopMode = DesktopClickSingle
+	}
+	if s.GPU != GPUAuto && s.GPU != GPUOn && s.GPU != GPUOff {
+		s.GPU = GPUAuto
 	}
 	s.Companions = normalizeApps(s.Companions)
 	s.KeepTogether = normalizeApps(s.KeepTogether)

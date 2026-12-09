@@ -6,6 +6,7 @@ import (
 	"image"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -120,6 +121,90 @@ func Capture(h HWND, maxHeight int) *image.RGBA {
 	}
 	if blank {
 		return nil // how PrintWindow fails for windows it cannot draw
+	}
+	return img
+}
+
+// CaptureIconic captures a thumbnail of a minimized window without flashing it
+// on screen or stealing focus: it temporarily places the window off-screen at
+// near-zero opacity without DWM transitions, asks it to paint via PrintWindow,
+// and restores its exact original WINDOWPLACEMENT and extended styles.
+func CaptureIconic(h HWND, maxHeight int) *image.RGBA {
+	if !IsWindow(h) || !IsIconic(h) || IsHung(h) || maxHeight <= 0 || !Responsive(h, 150*time.Millisecond) {
+		return nil
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origWP := windowPlacement{Length: uint32(unsafe.Sizeof(windowPlacement{}))}
+	if !boolCall(procGetWindowPlacement, uintptr(h), uintptr(unsafe.Pointer(&origWP))) {
+		return nil
+	}
+	origEx := ExStyle(h)
+	const (
+		restoreToMaximized = 0x2
+		lwaAlpha           = 0x2
+		swShowMaximized    = 3
+	)
+	tempWP := origWP
+	tempWP.Flags &^= restoreToMaximized
+	w, ht := origWP.NormalPosition.W(), origWP.NormalPosition.H()
+	if w < 120 || ht < 80 {
+		w, ht = 1024, 720
+	}
+	vs := VirtualScreen()
+	at := Rect{Left: vs.Right + 240, Top: vs.Top + 60, Right: vs.Right + 240 + w, Bottom: vs.Top + 60 + ht}
+	if origEx&WsExToolWindow == 0 {
+		mi := monitorInfo(MonitorFromRect(at))
+		at = at.Offset(mi.Monitor.Left-mi.Work.Left, mi.Monitor.Top-mi.Work.Top)
+	}
+	tempWP.NormalPosition = at
+	tempWP.ShowCmd = swShowNoActivate
+
+	SetTransitionsDisabled(h, true)
+	addedLayered := origEx&WsExLayered == 0
+	if addedLayered {
+		SetExStyleBits(h, WsExLayered, 0)
+		procSetLayeredWindowAttributes.Call(uintptr(h), 0, 1, lwaAlpha)
+	}
+	defer func() {
+		back := origWP
+		if Foreground() == h {
+			if origWP.Flags&restoreToMaximized != 0 {
+				back.ShowCmd = swShowMaximized
+			} else {
+				back.ShowCmd = swRestore
+			}
+		} else {
+			back.ShowCmd = swShowMinNoActive
+		}
+		procSetWindowPlacement.Call(uintptr(h), uintptr(unsafe.Pointer(&back)))
+		if addedLayered {
+			SetExStyleBits(h, 0, WsExLayered)
+		}
+		SetTransitionsDisabled(h, false)
+	}()
+
+	if !boolCall(procSetWindowPlacement, uintptr(h), uintptr(unsafe.Pointer(&tempWP))) {
+		return nil
+	}
+	for range 6 {
+		if !IsIconic(h) {
+			break
+		}
+		time.Sleep(16 * time.Millisecond)
+	}
+	if IsIconic(h) {
+		return nil
+	}
+	Redraw(h)
+	time.Sleep(75 * time.Millisecond)
+	DwmFlush()
+	img := Capture(h, maxHeight)
+	if img == nil {
+		time.Sleep(90 * time.Millisecond)
+		DwmFlush()
+		img = Capture(h, maxHeight)
 	}
 	return img
 }

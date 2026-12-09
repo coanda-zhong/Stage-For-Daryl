@@ -11,14 +11,17 @@ import (
 )
 
 func TestNormalizeClamps(t *testing.T) {
-	s := Settings{Mode: "sideways", Width: 9000, IconScale: 0.1, Quality: "ultra"}.Normalize()
-	if s.Mode != Fixed || s.Width != MaxWidth || s.IconScale != MinIconScale || s.Quality != Low {
+	s := Settings{Mode: "sideways", Width: 9000, IconScale: 0.1, Quality: "ultra", PreviewMode: "fast"}.Normalize()
+	if s.Mode != Fixed || s.Width != MaxWidth || s.IconScale != MinIconScale || s.Quality != Medium || s.PreviewMode != PreviewOnDemand {
 		t.Fatalf("got %+v", s)
 	}
-	if s := (Settings{Quality: High}).Normalize(); s.Quality != High {
-		t.Fatalf("high quality normalized to %q", s.Quality)
+	if s := (Settings{Quality: High, PreviewMode: Preview2s}).Normalize(); s.Quality != High || s.PreviewMode != Preview2s {
+		t.Fatalf("high/2s normalized to %q / %q", s.Quality, s.PreviewMode)
 	}
-	if s := (Settings{}).Normalize(); s.Width != 200 || s.IconScale != 1 || s.Quality != Low {
+	if s := (Settings{Quality: Low, PreviewMode: Preview5s}).Normalize(); s.Quality != Low || s.PreviewMode != Preview5s {
+		t.Fatalf("low/5s normalized to %q / %q", s.Quality, s.PreviewMode)
+	}
+	if s := (Settings{}).Normalize(); s.Width != 200 || s.IconScale != 1 || s.Quality != Medium || s.PreviewMode != PreviewOnDemand {
 		t.Fatalf("zero settings normalized to %+v", s)
 	}
 }
@@ -302,23 +305,49 @@ func TestFlightSpeed(t *testing.T) {
 	}
 }
 
-// Checking for updates is on by default, for settings saved before it was
-// a choice too, and stays off once turned off.
+// Checking for updates is off by default for this custom build and stays off
+// or on once saved.
 func TestCheckUpdates(t *testing.T) {
 	st := NewStore(t.TempDir())
 	if err := os.WriteFile(st.Path, []byte(`{"winTab": false}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if s := st.Load(); !s.CheckUpdates {
-		t.Fatalf("older settings loaded %+v", s)
+	if s := st.Load(); s.CheckUpdates {
+		t.Fatalf("older settings loaded checkUpdates on: %+v", s)
 	}
 	s := Default()
-	s.CheckUpdates = false
+	s.CheckUpdates = true
 	if err := st.Save(s); err != nil {
 		t.Fatal(err)
 	}
-	if st.Load().CheckUpdates {
-		t.Fatal("turned off, checking for updates came back on")
+	if !st.Load().CheckUpdates {
+		t.Fatal("turned on, checking for updates did not persist")
+	}
+}
+
+func TestDesktopClickAndGPUSettings(t *testing.T) {
+	s := (Settings{ClickDesktopMode: "triple", GPU: "turbo"}).Normalize()
+	if s.ClickDesktopMode != DesktopClickSingle {
+		t.Fatalf("desktop click mode normalized to %q", s.ClickDesktopMode)
+	}
+	if s.GPU != GPUAuto {
+		t.Fatalf("gpu mode normalized to %q", s.GPU)
+	}
+	def := Default()
+	if !def.IncludeMinimized || def.ShowCloseButton || def.ClickDesktopMode != DesktopClickSingle || def.GPU != GPUAuto {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+	st := NewStore(t.TempDir())
+	def.IncludeMinimized = false
+	def.ShowCloseButton = true
+	def.ClickDesktopMode = DesktopClickDouble
+	def.GPU = GPUOff
+	if err := st.Save(def); err != nil {
+		t.Fatal(err)
+	}
+	got := st.Load()
+	if got.IncludeMinimized || !got.ShowCloseButton || got.ClickDesktopMode != DesktopClickDouble || got.GPU != GPUOff {
+		t.Fatalf("round-trip loaded %+v", got)
 	}
 }
 

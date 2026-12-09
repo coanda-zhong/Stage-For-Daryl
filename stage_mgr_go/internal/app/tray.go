@@ -9,7 +9,7 @@ import (
 
 func (a *App) setUpTray() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:      "stagebar",
+		ID:      "stage-for-daryl",
 		Icon:    a.trayIcon,
 		ToolTip: a.tr().AppName,
 		Menu:    a.trayMenu(),

@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="stage_mgr_go/resources/icon.png" width="128" height="128" alt="Stage Manager for Windows 图标">
+  <img src="stage_mgr_go/resources/icon.png" width="128" height="128" alt="Stage For Daryl 图标">
 </p>
 
-<h1 align="center">Stage Manager for Windows</h1>
+<h1 align="center">Stage For Daryl</h1>
 
 <p align="center">
-  把 macOS 的“台前调度”搬到 Windows 上。
+  把 macOS 的“台前调度”搬到 Windows 上（Daryl 定制增强版）。
 </p>
 
 <p align="center">
@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/e1roy/stage-manager-for-windows/releases"><img src="https://img.shields.io/github/v/release/e1roy/stage-manager-for-windows" alt="最新版本"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/e1roy/stage-manager-for-windows" alt="MIT 许可证"></a>
+  <a href="https://github.com/coanda-zhong/Stage-For-Daryl/releases"><img src="https://img.shields.io/github/v/release/coanda-zhong/Stage-For-Daryl" alt="最新版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/coanda-zhong/Stage-For-Daryl" alt="MIT 许可证"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4" alt="Windows 10/11">
 </p>
 
@@ -27,6 +27,15 @@ https://github.com/user-attachments/assets/d7c72abf-a951-44b9-9254-7b855a17b556
 ## 它是干什么的
 
 桌面上只留你正在用的那个应用，其他的都缩成小卡片排在屏幕左边。想切到哪个，点一下卡片就行。
+
+## Stage For Daryl 定制增强
+
+- **点击桌面空白处清空 / 再次点击恢复（类 macOS 台前调度）**：点击非窗口空白区域直接收起当前舞台显示桌面，再次点击空白处恢复刚收起的窗口（关闭最后窗口后点击桌面也可恢复上一个窗口）；支持单击 / 双击触发切换。
+- **全场景防误触保护（本地鼠标 + 远程控制通用）**：自动识别系统托盘展开面板（`^`）、右键菜单、下拉框、剪贴板抽屉（如 `ClipboardWin`、`Win+V`）及各类第三方悬浮工具，点击外部仅收起浮层，绝不误触发舞台来回切换；同时完美兼容网易 UU 远程等远控输入。
+- **最小化窗口保留在侧边栏 & 静默缩略图预热**：已最小化的窗口仍保留在左侧卡片列表，后台在屏外以全透明无闪烁方式静默补齐真实缩略图，告别灰底大图标。
+- **直观画质档位与按需刷新**：切换动画画质直观标示 `640P` / `1080P`（默认）/ `原画` 并附实时说明，悬停预抓与恢复动画严格对齐画质不跳变；侧边栏缩略图支持 `按需补齐`（默认静止 0 轮询）/ `5秒刷新` / `2秒刷新` 三档。
+- **关闭按钮防误触与自定义开关**：支持独立开关卡片关闭按钮（默认关闭；开启后需持续悬停 `450ms` 才渐显 `×` 并响应点击，快速点卡片零误触），以及“最小化或关闭后是否自动切回上一窗口”开关与 GPU / CPU 渲染切换。
+- **独立配置目录与窗口防漂移**：配置与状态独立存储于 `%LOCALAPPDATA%\Stage For Daryl`，并修复左侧固定栏下重复打开窗口向右偏移及 `Win+D` 焦点回弹问题。
 
 ## 功能
 
@@ -50,7 +59,7 @@ https://github.com/user-attachments/assets/d7c72abf-a951-44b9-9254-7b855a17b556
 
 ## 安装
 
-到 [Releases](https://github.com/e1roy/stage-manager-for-windows/releases/latest) 下载安装包，双击装上就能用，不需要管理员权限。
+到 [Releases](https://github.com/coanda-zhong/Stage-For-Daryl/releases/latest) 下载安装包或便携版 `Stage For Daryl.exe`，双击即可运行，不需要管理员权限。
 
 > [!NOTE]
 > 安装包没有签名，Windows 可能提示“未知发布者”，点“仍要运行”即可。
@@ -80,12 +89,12 @@ https://github.com/user-attachments/assets/d7c72abf-a951-44b9-9254-7b855a17b556
 需要 Go 1.27.3 以上：
 
 ```powershell
-git clone git@github.com:e1roy/stage-manager-for-windows.git
-cd stage-manager-for-windows\stage_mgr_go
+git clone https://github.com/coanda-zhong/Stage-For-Daryl.git
+cd Stage-For-Daryl\stage_mgr_go
 go run .
 ```
 
-代码结构、构建与安全的调试方式见 [stage_mgr_go/README.md](stage_mgr_go/README.md)；某个行为在哪里、改一处要动哪些文件，见 [docs/CODEMAP.md](docs/CODEMAP.md)。欢迎提 [Issue](https://github.com/e1roy/stage-manager-for-windows/issues) 和 PR。
+代码结构、构建与安全的调试方式见 [stage_mgr_go/README.md](stage_mgr_go/README.md)；某个行为在哪里、改一处要动哪些文件，见 [docs/CODEMAP.md](docs/CODEMAP.md)。欢迎提 [Issue](https://github.com/coanda-zhong/Stage-For-Daryl/issues) 和 PR。
 
 ## 其他
 
@@ -93,4 +102,4 @@ go run .
 
 ## 致谢
 
-本项目 fork 自 [renkai9418/stage-bar](https://github.com/renkai9418/stage-bar)，感谢 [@renkai9418](https://github.com/renkai9418) 的原始工作。
+本项目基于 [e1roy/stage-manager-for-windows](https://github.com/e1roy/stage-manager-for-windows) 与 [renkai9418/stage-bar](https://github.com/renkai9418/stage-bar) 定制开发，感谢 [@e1roy](https://github.com/e1roy) 与 [@renkai9418](https://github.com/renkai9418) 的开源贡献。

@@ -289,9 +289,24 @@ func MoveAsync(h HWND, x, y int32) bool {
 	return SetWindowPos(h, 0, x, y, 0, 0, SwpNoSize|SwpNoZOrder|SwpNoActivate|SwpAsyncWindowPos)
 }
 
-func ShowNoActivate(h HWND) { procShowWindowAsync.Call(uintptr(h), swShowNoActivate) }
-func Hide(h HWND)           { procShowWindow.Call(uintptr(h), swHide) }
-func Minimize(h HWND)       { procShowWindowAsync.Call(uintptr(h), swMinimize) }
+func ShowNoActivate(h HWND)     { procShowWindowAsync.Call(uintptr(h), swShowNoActivate) }
+func Hide(h HWND)               { procShowWindow.Call(uintptr(h), swHide) }
+func Minimize(h HWND)           { procShowWindowAsync.Call(uintptr(h), swMinimize) }
+func MinimizeNoActivate(h HWND) { procShowWindowAsync.Call(uintptr(h), swShowMinNoActive) }
+
+// IsFullscreenOn reports whether h is a visible, non-shell window covering the
+// entire monitor rectangle mon (exclusive or borderless full screen).
+func IsFullscreenOn(h HWND, mon Rect) bool {
+	if mon.Empty() || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h) || IsCloaked(h) {
+		return false
+	}
+	c := ClassName(h)
+	if c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" {
+		return false
+	}
+	r := WindowRect(h)
+	return r.Left <= mon.Left && r.Top <= mon.Top && r.Right >= mon.Right && r.Bottom >= mon.Bottom
+}
 
 // Redraw asks a window to repaint everything, frame and children included,
 // without erasing what it shows first.

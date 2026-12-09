@@ -14,7 +14,6 @@ const (
 	wmLButtonUp   = 0x0202
 	wmNcHitTest   = 0x0084
 	htMinButton   = 8
-	llmhfInjected = 0x1
 	// minBand is how far down from the top of a window, in DIPs, a click
 	// may be on its minimize button. Below it no app is asked where the
 	// click is: every click waits for the answer, the whole system's.
@@ -112,7 +111,7 @@ func onMinButton(p Point, want func(HWND) bool) HWND {
 }
 
 var minButtonCallback = syscall.NewCallback(func(code, wParam uintptr, m *msllHookStruct) uintptr {
-	if int32(code) == hcAction && m.Flags&llmhfInjected == 0 {
+	if int32(code) == hcAction && m.Extra != maskTag {
 		want, fn := minButton.want.Load(), minButton.fn.Load()
 		switch wParam {
 		case wmLButtonDown:

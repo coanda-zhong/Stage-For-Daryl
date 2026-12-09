@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -40,14 +41,40 @@ func (a *App) hookEvents() {
 // sync* functions of the hooks (TestHooksSyncTogether).
 func (a *App) syncHooks() {
 	a.syncWinDesktop()
+	a.syncDesktopClick()
 	a.syncMinButton()
 	a.syncWinTab()
 }
 
-// Give the native shortcuts back whenever stages are not being hidden or
-// there is no managed display to send them to.
+// Take Win+D and Win+M whenever at least one display is managed so showing the
+// desktop clears managed displays cleanly without fighting Windows Shell or
+// bouncing windows back.
 func (a *App) wantsWinDesktop() bool {
-	return a.settings.HideInactive && !a.quitting && slices.ContainsFunc(a.displays, a.managed)
+	return !a.quitting && slices.ContainsFunc(a.displays, a.managed)
+}
+
+func (a *App) wantsDesktopClick() bool {
+	return a.settings.ClickDesktopClears && !a.quitting && slices.ContainsFunc(a.displays, a.managed)
+}
+
+func (a *App) syncDesktopClick() {
+	want := a.wantsDesktopClick()
+	if want == (a.unhookDesktopClick != nil) {
+		return
+	}
+	if !want {
+		a.unhookDesktopClick()
+		a.unhookDesktopClick = nil
+		return
+	}
+	unhook, err := winapi.HookDesktopClick(func(c winapi.DesktopClick) {
+		post(func() { a.onDesktopClick(c) })
+	})
+	if err != nil {
+		log.Println("stagebar: watching desktop clicks:", err)
+	} else {
+		a.unhookDesktopClick = unhook
+	}
 }
 
 func (a *App) syncWinDesktop() {
@@ -82,25 +109,515 @@ func (a *App) stagesToClear() []*display {
 	return out
 }
 
-func (a *App) clearStages() {
-	if !a.ready || a.quitting || !a.settings.HideInactive {
-		return
+// desktopClearHold keeps automatic stage refill from popping windows back
+// right after Win+D or a desktop click cleared them.
+const desktopClearHold = 1200 * time.Millisecond
+
+// desktopToggleCooldown prevents an accidental double-click in single-click
+// mode from clearing the desktop on click 1 and immediately restoring on click 2.
+const desktopToggleCooldown = 350 * time.Millisecond
+
+// minimizeGuard keeps Windows' asynchronous Z-order handoff to a parked window
+// from waking the previous stage after a manual minimize when
+// MinimizeReturnPrevious is off.
+const minimizeGuard = 600 * time.Millisecond
+
+// desktopClickCounter turns consecutive blank-desktop clicks into single (1)
+// and double (2) click counts on the main thread.
+type desktopClickCounter struct {
+	lastValid bool
+	lastPt    winapi.Point
+	lastTime  uint32
+}
+
+func (t *desktopClickCounter) reset() { *t = desktopClickCounter{} }
+
+func (t *desktopClickCounter) count(pt winapi.Point, at, dblMs uint32) int {
+	if dblMs < 200 || dblMs > 800 {
+		dblMs = 500
 	}
-	for _, d := range a.stagesToClear() {
-		a.switchStage(d, nil, 0, false, false)
+	const slop = 10
+	dx := pt.X - t.lastPt.X
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := pt.Y - t.lastPt.Y
+	if dy < 0 {
+		dy = -dy
+	}
+	if t.lastValid && at >= t.lastTime && at-t.lastTime <= dblMs && dx <= slop && dy <= slop {
+		t.lastValid = false
+		return 2
+	}
+	t.lastValid = true
+	t.lastPt = pt
+	t.lastTime = at
+	return 1
+}
+
+// cancelPendingForeground drops any delayed foreground follow and pending
+// minimize settlements so a desktop clear never bounces a window back up.
+func (a *App) cancelPendingForeground() {
+	a.fg.h = 0
+	if a.fg.timer != nil {
+		a.fg.timer.Stop()
+		a.fg.timer = nil
+	}
+	for h, t := range a.minimizing {
+		t.stop()
+		delete(a.minimizing, h)
+	}
+	for _, d := range a.displays {
+		d.refill = false
 	}
 }
 
+// visibleWindowsOn returns the non-hidden windows currently showing on d.
+func (a *App) visibleWindowsOn(d *display) []catalog.Window {
+	var out []catalog.Window
+	for _, w := range a.windows {
+		if !a.hidden(w) && a.displayOf(w) == d {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// minimizeDisplayWindows captures fresh stills of visible windows on d and
+// minimizes them without activating another window, leaving them listed as
+// cards in the sidebar.
+func (a *App) minimizeDisplayWindows(d *display, skipFullscreen bool) {
+	if !a.live(d) {
+		return
+	}
+	a.windows = a.cat.Windows()
+	vis := a.visibleWindowsOn(d)
+	if len(vis) == 0 {
+		return
+	}
+	mon := d.mon.Monitor
+	hs := make([]winapi.HWND, 0, len(vis))
+	for _, w := range vis {
+		if skipFullscreen && winapi.IsFullscreenOn(w.HWND, mon) {
+			continue
+		}
+		hs = append(hs, w.HWND)
+	}
+	if len(hs) == 0 {
+		return
+	}
+	a.desktopHoldUntil = time.Now().Add(desktopClearHold)
+	a.cancelPendingForeground()
+	a.media.capture(hs, false, 120*time.Millisecond, func() {
+		if !a.live(d) {
+			return
+		}
+		a.desktopHoldUntil = time.Now().Add(desktopClearHold)
+		a.cancelPendingForeground()
+		for _, h := range hs {
+			if winapi.IsWindow(h) && !winapi.IsIconic(h) {
+				winapi.MinimizeNoActivate(h)
+			}
+		}
+		if len(vis) > 0 {
+			d.model.Switch([]string{vis[0].App}, time.Now())
+		}
+		d.model.Switch(nil, time.Now())
+		d.refill = false
+		winapi.FocusDesktopShell()
+		a.refreshSoon()
+	})
+}
+
+func (a *App) clearStages() {
+	if !a.ready || a.quitting {
+		return
+	}
+	if a.anyOverview() {
+		a.closeOverviews(nil)
+	}
+	a.desktopHoldUntil = time.Now().Add(desktopClearHold)
+	a.minimizeGuardUntil = time.Now().Add(desktopClearHold)
+	a.cancelPendingForeground()
+	if !a.settings.HideInactive {
+		for _, d := range a.displays {
+			if a.managed(d) {
+				a.minimizeDisplayWindows(d, false)
+			}
+		}
+		return
+	}
+	cleared := false
+	for _, d := range a.stagesToClear() {
+		a.switchStage(d, nil, 0, false, false)
+		cleared = true
+	}
+	if cleared {
+		winapi.FocusDesktopShell()
+	}
+}
+
+// desktopClickMatches reports whether clicks satisfies the configured desktop
+// trigger mode.
+func desktopClickMatches(mode settings.DesktopClickMode, clicks int) bool {
+	if mode == settings.DesktopClickDouble {
+		return clicks == 2
+	}
+	return clicks == 1
+}
+
+// pointHitsVisibleWindow reports whether pt lies inside any visible non-hidden
+// catalog window on any display (including a window straddling monitor edges).
+func (a *App) pointHitsVisibleWindow(pt winapi.Point) bool {
+	for _, w := range a.windows {
+		if !a.hidden(w) && w.Frame.Contains(pt) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOwnProcessWindow(h winapi.HWND) bool {
+	if h == 0 {
+		return false
+	}
+	pid, _ := winapi.ProcessID(h)
+	return pid != 0 && pid == uint32(os.Getpid())
+}
+
+// snapshotTransientOverlays records visible, uncloaked top-level floating/tool
+// windows outside the normal stage catalog so a post-click check can tell if
+// the click just dismissed or slid away a non-activating drawer (e.g. a
+// clipboard bar or custom popup).
+func (a *App) snapshotTransientOverlays() map[winapi.HWND]winapi.Rect {
+	out := map[winapi.HWND]winapi.Rect{}
+	self := uint32(os.Getpid())
+	winapi.EnumWindows(func(h winapi.HWND) bool {
+		if !winapi.IsWindowVisible(h) || winapi.IsIconic(h) || winapi.IsCloaked(h) {
+			return true
+		}
+		if winapi.ExStyle(h)&winapi.WsExTransparent != 0 {
+			return true
+		}
+		if winapi.IsDesktopWindow(h) || winapi.IsTaskbar(h) {
+			return true
+		}
+		if pid, _ := winapi.ProcessID(h); pid == 0 || pid == self {
+			return true
+		}
+		if a.park != nil && (a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h))) {
+			return true
+		}
+		if _, listed := a.listed(h); listed {
+			return true
+		}
+		r := winapi.WindowRect(h)
+		if !r.Empty() {
+			out[h] = r
+		}
+		return true
+	})
+	return out
+}
+
+func anyTransientOverlayDismissedOrMoved(before map[winapi.HWND]winapi.Rect) winapi.HWND {
+	for h, r0 := range before {
+		if !winapi.IsWindow(h) || !winapi.IsWindowVisible(h) || winapi.IsCloaked(h) || winapi.WindowRect(h) != r0 {
+			return h
+		}
+	}
+	return 0
+}
+
+// pointHitsOwnChrome reports whether pt lies on Stage For Daryl's own
+// interactive UI (Settings window, hot-corner button, or strip cards, lineup,
+// and overview footer button). Blank space in the strip band returns false so
+// clicking empty strip wallpaper clears the stage just like blank wallpaper.
+func (a *App) pointHitsOwnChrome(d *display, pt winapi.Point) bool {
+	if sw := a.settingsUI; sw != nil && sw.win != nil {
+		sh := winapi.HWND(sw.win.NativeHandle())
+		if winapi.IsWindowVisible(sh) && !winapi.IsIconic(sh) && winapi.FrameBounds(sh).Contains(pt) {
+			return true
+		}
+	}
+	if h := a.hint; h != nil && h.visible && winapi.WindowRect(h.hwnd).Contains(pt) {
+		return true
+	}
+	if d.strip != nil && d.strip.visible && d.strip.rect.Contains(pt) {
+		if d.strip.over(pt) || d.strip.overLineup(pt) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyBlankClick implements a lightbox-style blank-area hit test: any
+// non-drag click inside display d's work/strip area that does NOT land on any
+// visible window, dialog, popup menu, shell flyout, taskbar, or sidebar card
+// counts as clicking blank backdrop, regardless of transparent GPU overlays or
+// third-party wallpaper layers.
+func (a *App) classifyBlankClick(d *display, c winapi.DesktopClick) (blank, onStrip bool) {
+	if c.DownPopup {
+		traceClick("reject pt=%v: popup/flyout open at mouse-down (downTop=%#x)", c.UpPt, c.DownTop)
+		return false, false
+	}
+	if d.strip != nil && d.strip.visible && (d.strip.dragging || d.strip.holding || a.cardDrag != nil) {
+		traceClick("reject pt=%v: strip drag/hold", c.UpPt)
+		return false, false
+	}
+	mon := winapi.MonitorInfo(d.mon.Handle)
+	if mon.Monitor.Empty() {
+		mon = d.mon
+	}
+	// If WindowFromPoint at mouse-down hit a sub-monitor non-desktop window
+	// (such as a custom borderless tray menu that closed itself on button-up),
+	// treat it as clicking that popup rather than blank wallpaper.
+	isOwnStrip := d.strip != nil && d.strip.visible && c.DownTop == d.strip.hwnd
+	if c.DownTop != 0 && !isOwnStrip && !winapi.IsDesktopWindow(c.DownTop) && !c.DownTopRect.Empty() {
+		fullOverlay := c.DownTopRect.Left <= mon.Monitor.Left && c.DownTopRect.Top <= mon.Monitor.Top &&
+			c.DownTopRect.Right >= mon.Monitor.Right && c.DownTopRect.Bottom >= mon.Monitor.Bottom
+		if !fullOverlay && c.DownTopRect.Contains(c.DownPt) {
+			traceClick("reject pt=%v: mouse-down hit sub-monitor window %#x rect=%v", c.UpPt, c.DownTop, c.DownTopRect)
+			return false, false
+		}
+	}
+	inStripDown := d.strip != nil && d.strip.visible && d.strip.rect.Contains(c.DownPt)
+	inStripUp := d.strip != nil && d.strip.visible && d.strip.rect.Contains(c.UpPt)
+	if (!mon.Work.Contains(c.DownPt) && !inStripDown) || (!mon.Work.Contains(c.UpPt) && !inStripUp) {
+		traceClick("reject pt=%v: outside work=%v strip=%v", c.UpPt, mon.Work, d.strip != nil)
+		return false, false
+	}
+	if winapi.IsTaskbar(c.DownTop) || winapi.IsTaskbar(c.UpTop) ||
+		winapi.PointOnTaskbar(c.DownPt) || winapi.PointOnTaskbar(c.UpPt) {
+		traceClick("reject pt=%v: taskbar", c.UpPt)
+		return false, false
+	}
+	if a.pointHitsOwnChrome(d, c.DownPt) || a.pointHitsOwnChrome(d, c.UpPt) {
+		traceClick("reject pt=%v: own chrome", c.UpPt)
+		return false, false
+	}
+	a.windows = a.cat.Windows()
+	// Universal rule 1: if foreground at mouse-down belonged to an unlisted
+	// floating tool/drawer (such as ClipboardWin, uTools, Listary, Win+V, or a
+	// third-party popup), clicking outside it is only meant to dismiss that
+	// drawer, never to toggle Stage Manager's windows.
+	if c.DownFg != 0 {
+		fgRoot := catalog.RootOwner(c.DownFg)
+		if fgRoot != 0 &&
+			!winapi.IsDesktopWindow(c.DownFg) && !winapi.IsDesktopWindow(fgRoot) &&
+			!winapi.IsTaskbar(c.DownFg) && !winapi.IsTaskbar(fgRoot) &&
+			!isOwnProcessWindow(fgRoot) {
+			if _, listed := a.listed(fgRoot); !listed {
+				traceClick("reject pt=%v: mouse-down foreground was unlisted tool/drawer %#x %q class=%q",
+					c.UpPt, fgRoot, winapi.Title(fgRoot), winapi.ClassName(fgRoot))
+				return false, false
+			}
+		}
+	}
+	if a.pointHitsVisibleWindow(c.DownPt) || a.pointHitsVisibleWindow(c.UpPt) {
+		traceClick("reject pt=%v: hit catalog window", c.UpPt)
+		return false, false
+	}
+	fgRoot := catalog.RootOwner(winapi.Foreground())
+	for _, h := range a.cat.Movable() {
+		if a.park != nil && (a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h))) {
+			continue
+		}
+		// Skip unfocused topmost full-monitor overlays (e.g. remote/screen overlays).
+		if h != fgRoot && winapi.ExStyle(h)&winapi.WsExTopmost != 0 && winapi.IsFullscreenOn(h, mon.Monitor) {
+			continue
+		}
+		r := winapi.FrameBounds(h)
+		if r.Contains(c.DownPt) || r.Contains(c.UpPt) {
+			traceClick("reject pt=%v: hit movable %#x %q class=%q rect=%v", c.UpPt, h, winapi.Title(h), winapi.ClassName(h), r)
+			return false, false
+		}
+	}
+	if winapi.PointHitsPopupOrFlyout(c.DownPt, c.UpPt) {
+		traceClick("reject pt=%v: popup/flyout", c.UpPt)
+		return false, false
+	}
+	return true, inStripDown || inStripUp
+}
+
+// hasVisibleStageOn reports whether display d currently has a visible window
+// on its desktop (or a stage heading onto it when HideInactive is enabled).
+func (a *App) hasVisibleStageOn(d *display) bool {
+	if a.settings.HideInactive {
+		return len(a.heading(d)) > 0 || len(a.visibleWindowsOn(d)) > 0
+	}
+	return len(a.visibleWindowsOn(d)) > 0
+}
+
+// restoreSetFor picks the sidebar card to bring back when clicking an empty
+// desktop: first the most recently active stage that still has open windows
+// (skipping any apps that were closed), else the top waiting card in the strip.
+func (a *App) restoreSetFor(d *display) *set {
+	if prev := d.model.Previous(); len(prev) > 0 {
+		for _, s := range d.sets {
+			if !s.staged && slices.ContainsFunc(s.apps, func(g *group) bool { return g.app == prev[0] }) {
+				return s
+			}
+		}
+	}
+	for _, s := range d.sets {
+		if !s.staged && len(s.windows) > 0 {
+			return s
+		}
+	}
+	return nil
+}
+
+// onDesktopClick handles a non-drag left click from the mouse hook, toggling
+// between clearing visible windows to reveal the desktop and restoring the
+// most recent surviving window when the desktop is already empty.
+func (a *App) onDesktopClick(c winapi.DesktopClick) {
+	if !a.ready || a.quitting || !a.settings.ClickDesktopClears || a.hold == holdOverview {
+		traceClick("skip pt=%v: ready=%v quitting=%v on=%v hold=%v", c.UpPt, a.ready, a.quitting, a.settings.ClickDesktopClears, a.hold)
+		a.desktopClicks.reset()
+		return
+	}
+	d := a.displayByHandle(winapi.MonitorFromPoint(c.UpPt))
+	if d == nil || !a.managed(d) {
+		traceClick("skip pt=%v: unmanaged display", c.UpPt)
+		a.desktopClicks.reset()
+		return
+	}
+	blank, onStrip := a.classifyBlankClick(d, c)
+	if !blank {
+		a.desktopClicks.reset()
+		return
+	}
+	clicks := 1
+	if a.settings.ClickDesktopMode == settings.DesktopClickDouble {
+		clicks = a.desktopClicks.count(c.UpPt, c.Time, winapi.DoubleClickTime())
+		if !desktopClickMatches(a.settings.ClickDesktopMode, clicks) {
+			traceClick("wait pt=%v: clicks=%d mode=%s", c.UpPt, clicks, a.settings.ClickDesktopMode)
+			return
+		}
+	}
+	if time.Since(a.lastDesktopToggle) < desktopToggleCooldown {
+		traceClick("cooldown pt=%v: elapsed=%v", c.UpPt, time.Since(a.lastDesktopToggle))
+		return
+	}
+	overlays := a.snapshotTransientOverlays()
+	pt := c.UpPt
+	runAfterVerify := func(action func(), tag string) {
+		go func() {
+			t0 := time.Now()
+			if !onStrip && winapi.IsDesktopIconAt(pt) {
+				traceClick("ignore-%s pt=%v: desktop icon", tag, pt)
+				return
+			}
+			// Universal rule 2: give non-activating drawers/popups ~45ms from
+			// button-up to hide or begin sliding away; if any did, this click
+			// just dismissed an overlay and must leave stages untouched.
+			if len(overlays) > 0 {
+				if rem := 45*time.Millisecond - time.Since(t0); rem > 0 {
+					time.Sleep(rem)
+				}
+			}
+			post(func() {
+				if dismissed := anyTransientOverlayDismissedOrMoved(overlays); dismissed != 0 {
+					traceClick("ignore-%s pt=%v: click dismissed/moved overlay %#x %q class=%q",
+						tag, pt, dismissed, winapi.Title(dismissed), winapi.ClassName(dismissed))
+					return
+				}
+				action()
+			})
+		}()
+	}
+
+	hasVisible := a.hasVisibleStageOn(d)
+	if !hasVisible {
+		if !a.settings.ClickDesktopRestores {
+			traceClick("noop pt=%v: desktop empty and restore disabled", c.UpPt)
+			return
+		}
+		a.arrange(d, a.groupsOf(d), time.Now())
+		if a.restoreSetFor(d) == nil {
+			traceClick("noop pt=%v: desktop empty and no open windows to restore", c.UpPt)
+			return
+		}
+		traceClick("accept-restore pt=%v: clicks=%d onStrip=%v", c.UpPt, clicks, onStrip)
+		runAfterVerify(func() { a.restoreDisplayDesktop(d) }, "restore")
+		return
+	}
+	traceClick("accept-clear pt=%v: clicks=%d onStrip=%v hideInactive=%v", c.UpPt, clicks, onStrip, a.settings.HideInactive)
+	runAfterVerify(func() { a.clearDisplayDesktop(d) }, "clear")
+}
+
+// clearDisplayDesktop clears display d to reveal its desktop after a verified
+// click on blank space outside visible windows.
+func (a *App) clearDisplayDesktop(d *display) {
+	if !a.ready || !a.live(d) || !a.settings.ClickDesktopClears || a.hold == holdOverview {
+		return
+	}
+	debugf("desktop click on %s: clearing desktop (hideInactive=%v)", d.mon.Device, a.settings.HideInactive)
+	now := time.Now()
+	a.lastDesktopToggle = now
+	a.desktopClicks.reset()
+	a.desktopHoldUntil = now.Add(desktopClearHold)
+	a.minimizeGuardUntil = now.Add(desktopClearHold)
+	a.cancelPendingForeground()
+	if a.settings.HideInactive {
+		if len(a.heading(d)) > 0 || len(a.visibleWindowsOn(d)) > 0 {
+			a.switchStage(d, nil, 0, false, false)
+			if fg := catalog.RootOwner(winapi.Foreground()); fg != 0 && !winapi.IsDesktopWindow(fg) && !winapi.IsTaskbar(fg) {
+				winapi.FocusDesktopShell()
+			}
+		}
+		return
+	}
+	a.minimizeDisplayWindows(d, true)
+}
+
+// restoreDisplayDesktop restores the most recent surviving stage on display d
+// when the user clicks blank space on an empty desktop.
+func (a *App) restoreDisplayDesktop(d *display) {
+	if !a.ready || !a.live(d) || !a.settings.ClickDesktopClears || !a.settings.ClickDesktopRestores || a.hold == holdOverview {
+		return
+	}
+	a.windows = a.cat.Windows()
+	if a.hasVisibleStageOn(d) {
+		return
+	}
+	a.arrange(d, a.groupsOf(d), time.Now())
+	s := a.restoreSetFor(d)
+	if s == nil {
+		return
+	}
+	debugf("desktop click on %s: restoring %q (hideInactive=%v)", d.mon.Device, s.title(), a.settings.HideInactive)
+	a.lastDesktopToggle = time.Now()
+	a.desktopClicks.reset()
+	a.desktopHoldUntil = time.Time{}
+	a.minimizeGuardUntil = time.Time{}
+	if a.settings.HideInactive {
+		a.pick(d, s)
+		return
+	}
+	for i := len(s.windows) - 1; i >= 1; i-- {
+		if winapi.IsIconic(s.windows[i].HWND) {
+			winapi.ShowNoActivate(s.windows[i].HWND)
+		}
+	}
+	winapi.Activate(s.front().HWND)
+	d.model.Switch(s.names(), time.Now())
+	a.refreshSoon()
+}
+
 // minimizeNext is the stage that takes the place of the set a window of
-// app is minimized from (settings.MinimizeToStrip): the stage before it,
-// or none. The grouped apps leave as one card. It is nil for an app that
-// is not on the stage.
-func minimizeNext(d *display, app string) []string {
+// app is minimized from (settings.MinimizeToStrip): the stage before it when
+// returnPrev is true, else empty so the desktop shows. The grouped apps leave
+// as one card. It is nil for an app that is not on the stage.
+func minimizeNext(d *display, app string, returnPrev bool) []string {
 	if !d.model.OnStage(app) {
 		return nil
 	}
-	if prev := d.model.Previous(); prev != nil {
-		return prev
+	if returnPrev {
+		if prev := d.model.Previous(); prev != nil {
+			return prev
+		}
 	}
 	return []string{}
 }
@@ -224,6 +741,16 @@ func (a *App) onMinimizeStart(h winapi.HWND) {
 	root := catalog.RootOwner(h)
 	if w, ok := a.listed(root); ok {
 		if d := a.stagedOn(w); d != nil {
+			if !a.settings.MinimizeReturnPrevious {
+				a.minimizeGuardUntil = time.Now().Add(minimizeGuard)
+				if a.fg.h != 0 && a.park.IsParked(catalog.RootOwner(a.fg.h)) {
+					a.fg.h = 0
+					if a.fg.timer != nil {
+						a.fg.timer.Stop()
+						a.fg.timer = nil
+					}
+				}
+			}
 			t := &minimizeTarget{d: d, app: w.App, root: root, mode: mode}
 			a.minimizing[h] = t
 			// A crashed/closed window may never report MinimizeEnd. Never
@@ -331,7 +858,7 @@ func (a *App) minimizeClicked(h winapi.HWND) {
 		if w, ok := a.listed(h); ok {
 			if d := a.stagedOn(w); d != nil {
 				debugf("minimize button %x: stage to the strip", h)
-				a.minimizeTo(d, minimizeNext(d, w.App))
+				a.minimizeTo(d, minimizeNext(d, w.App, a.settings.MinimizeReturnPrevious))
 				return
 			}
 		}
@@ -401,7 +928,7 @@ func (a *App) finishMinimize(h winapi.HWND, t *minimizeTarget) {
 		return
 	}
 	a.endMinimize(h, t)
-	if next := minimizeNext(t.d, t.app); next != nil {
+	if next := minimizeNext(t.d, t.app, a.settings.MinimizeReturnPrevious); next != nil {
 		a.minimizeTo(t.d, next)
 	}
 }
@@ -415,14 +942,21 @@ func (a *App) minimizeTo(d *display, next []string) {
 		a.fg.timer.Stop()
 		a.fg.timer = nil
 	}
+	if len(next) == 0 {
+		a.desktopHoldUntil = time.Now().Add(desktopClearHold)
+		a.minimizeGuardUntil = time.Now().Add(minimizeGuard)
+		d.refill = false
+	}
 	a.switchStage(d, next, 0, len(next) > 0, false)
+	if len(next) == 0 {
+		winapi.FocusDesktopShell()
+	}
 }
 
 // settleMinimize ends a minimize left to Windows, as Windows' own: the
 // window is on the taskbar. Was it the last on its stage, the stage before
-// comes back, as when the stage's windows close (refill); otherwise the
-// stage stays, with the user in it rather than in a parked window that
-// Windows may have handed the foreground to.
+// comes back only when MinimizeReturnPrevious is enabled; otherwise the
+// desktop stays clear and foreground is not left on a parked window.
 func (a *App) settleMinimize(h winapi.HWND, t *minimizeTarget) {
 	if t.step != minimizeSettling {
 		return
@@ -440,6 +974,23 @@ func (a *App) settleMinimize(h winapi.HWND, t *minimizeTarget) {
 		}
 	}
 	if len(left) == 0 {
+		if !a.settings.MinimizeReturnPrevious || time.Now().Before(a.desktopHoldUntil) || catalog.IsDesktop(winapi.Foreground()) {
+			a.desktopHoldUntil = time.Now().Add(desktopClearHold)
+			a.minimizeGuardUntil = time.Now().Add(minimizeGuard)
+			a.fg.h = 0
+			if a.fg.timer != nil {
+				a.fg.timer.Stop()
+				a.fg.timer = nil
+			}
+			t.d.refill = false
+			t.d.model.Switch(nil, time.Now())
+			fg := catalog.RootOwner(winapi.Foreground())
+			if a.park.IsParked(fg) {
+				winapi.FocusDesktopShell()
+			}
+			a.refreshSoon()
+			return
+		}
 		prev := t.d.model.Previous()
 		debugf("minimized %x, last on the stage: back to %v", h, prev)
 		if prev != nil {
@@ -492,6 +1043,9 @@ func (a *App) winTab() {
 
 func (a *App) onWinEvent(event uint32, h winapi.HWND) {
 	if a.quitting {
+		return
+	}
+	if len(a.warming) > 0 && (a.warming[h] != (winapi.Rect{}) || a.warming[catalog.RootOwner(h)] != (winapi.Rect{})) {
 		return
 	}
 	switch event {
@@ -559,6 +1113,19 @@ func (a *App) updateCovered() {
 	}
 }
 
+// suppressParkedBounce reports whether a foreground change to root right now is
+// Windows' Z-order bounce onto a parked window after a manual minimize or
+// desktop clear, rather than an intentional taskbar click.
+func (a *App) suppressParkedBounce(root winapi.HWND, now time.Time) bool {
+	if root == 0 || !now.Before(a.minimizeGuardUntil) || a.park == nil || !a.park.IsParked(root) {
+		return false
+	}
+	if winapi.IsTaskbar(winapi.WindowFromPoint(winapi.Cursor())) {
+		return false
+	}
+	return true
+}
+
 // onForeground follows the user to another window: its app takes the stage.
 func (a *App) onForeground(h winapi.HWND) {
 	if !a.ready {
@@ -567,6 +1134,17 @@ func (a *App) onForeground(h winapi.HWND) {
 	// Windows activates the next window while minimizing the old one. It
 	// must not pull a different group back onto the stage mid-restore.
 	if len(a.minimizing) > 0 {
+		return
+	}
+	root := catalog.RootOwner(h)
+	if a.suppressParkedBounce(root, time.Now()) {
+		debugf("foreground %x suppressed: parked bounce after minimize/clear", h)
+		a.fg.h = 0
+		if a.fg.timer != nil {
+			a.fg.timer.Stop()
+			a.fg.timer = nil
+		}
+		winapi.FocusDesktopShell()
 		return
 	}
 	// The window the user left gets a fresh still, for when its app goes.
@@ -585,13 +1163,17 @@ func (a *App) onForeground(h winapi.HWND) {
 		a.redraw()
 	}
 	debugf("foreground %x %q at %v iconic=%v parked=%v", h, winapi.ClassName(h), winapi.WindowRect(h), winapi.IsIconic(h), a.park.IsParked(catalog.RootOwner(h)))
-	if catalog.IsDesktop(h) {
-		// Clicking the wallpaper sends the stage to the strip, as on macOS.
-		// The button check keeps Win+D and the like out of it.
-		d := a.desktopClick()
-		debugf("desktop clicked, clears %v", d != nil)
-		if d != nil {
-			a.switchStage(d, nil, 0, false, false)
+	if catalog.IsDesktop(h) || winapi.IsTaskbar(h) {
+		// Desktop or taskbar became foreground (Win+D, Show Desktop, FocusDesktopShell,
+		// or clicking wallpaper/taskbar). Stop any pending foreground follow or refill
+		// so nothing bounces back onto the desktop.
+		a.fg.h = 0
+		if a.fg.timer != nil {
+			a.fg.timer.Stop()
+			a.fg.timer = nil
+		}
+		for _, d := range a.displays {
+			d.refill = false
 		}
 		return
 	}
@@ -608,25 +1190,6 @@ func sameProcess(a, b winapi.HWND) bool {
 	return pa != 0 && pa == pb
 }
 
-// desktopClick returns the display whose wallpaper was just clicked, if
-// that should clear its stage.
-func (a *App) desktopClick() *display {
-	if !a.settings.ClickDesktopClears || !a.settings.HideInactive || a.busy() || !winapi.LeftButtonDown() {
-		return nil
-	}
-	cur := winapi.Cursor()
-	d := a.displayByHandle(winapi.MonitorFromPoint(cur))
-	if d == nil || !a.managed(d) || d.model.Empty() {
-		return nil
-	}
-	// The strip lets clicks through wherever no card is: those reach the
-	// wallpaper and count.
-	if d.strip != nil && d.strip.visible && d.strip.rect.Contains(cur) && d.strip.over(cur) {
-		return nil
-	}
-	return d
-}
-
 func (a *App) settleForeground() {
 	a.fg.timer = nil
 	h := a.fg.h
@@ -637,11 +1200,17 @@ func (a *App) settleForeground() {
 		debugf("foreground %x is %x now", h, fg)
 		h, a.fg.h = fg, fg
 	}
-	if h == 0 || a.busy() {
+	if h == 0 || a.busy() || len(a.minimizing) > 0 {
 		debugf("foreground %x waits for the %v", h, a.hold)
 		return
 	}
 	root := catalog.RootOwner(h)
+	if a.suppressParkedBounce(root, time.Now()) {
+		debugf("settled foreground %x suppressed: parked bounce after minimize/clear", h)
+		a.fg.h = 0
+		winapi.FocusDesktopShell()
+		return
+	}
 	a.windows = a.cat.Windows()
 	w, ok := a.listed(root)
 	if !ok {
@@ -685,14 +1254,39 @@ func (a *App) settleForeground() {
 }
 
 // noteClosed remembers a window that closed or hid while on a stage, for
-// keepStage.
+// keepStage. When the last window on a stage closes and MinimizeReturnPrevious
+// is off, it also arms minimizeGuardUntil so Windows' Z-order bounce does not
+// automatically pop a parked background window over the desktop.
 func (a *App) noteClosed(h winapi.HWND) {
 	w, ok := a.listed(h)
 	if !ok || a.park.IsParked(h) {
 		return
 	}
-	if d := a.stagedOn(w); d != nil {
-		a.closed.h, a.closed.d, a.closed.at = h, d, time.Now()
+	d := a.stagedOn(w)
+	if d == nil {
+		return
+	}
+	now := time.Now()
+	a.closed.h, a.closed.d, a.closed.at = h, d, now
+	if !a.settings.MinimizeReturnPrevious {
+		hasOther := false
+		for _, ow := range a.windows {
+			if ow.HWND != h && !a.hidden(ow) && d.model.OnStage(ow.App) && a.displayOf(ow) == d &&
+				winapi.IsWindow(ow.HWND) && winapi.IsWindowVisible(ow.HWND) && !winapi.IsIconic(ow.HWND) {
+				hasOther = true
+				break
+			}
+		}
+		if !hasOther {
+			a.minimizeGuardUntil = now.Add(minimizeGuard)
+			if a.fg.h != 0 && a.park.IsParked(catalog.RootOwner(a.fg.h)) {
+				a.fg.h = 0
+				if a.fg.timer != nil {
+					a.fg.timer.Stop()
+					a.fg.timer = nil
+				}
+			}
+		}
 	}
 }
 

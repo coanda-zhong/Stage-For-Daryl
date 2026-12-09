@@ -299,6 +299,18 @@ func TestLineupCloseButton(t *testing.T) {
 	tt.Move(center(tile))
 	tt.Frame()
 	tt.Frame()
+	if _, ok := tt.Find(s.a.tr().CloseWindow); ok {
+		t.Fatal("lineup close button showed while ShowCloseButton is off")
+	}
+	s.a.settings.ShowCloseButton = true
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	tt.Frame()
+	if _, ok := tt.Find(s.a.tr().CloseWindow); ok {
+		t.Fatal("lineup close button showed before hover delay elapsed")
+	}
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
 	// The button shows at the caption's end while the pointer is on the tile.
 	x, y := tile.X+tile.W-lineupInset-1-8, tile.Y+lineupCaption/2
 	tt.Move(x, y)
@@ -327,6 +339,7 @@ func TestLineupOff(t *testing.T) {
 func TestLineupCloseButtonLongTitle(t *testing.T) {
 	for _, i := range []int{0, 1} {
 		s, got, tt := testLineup(t)
+		s.a.settings.ShowCloseButton = true
 		for _, g := range s.d.onStage {
 			for j := range g.windows {
 				g.windows[j].Title = "NewKing - jvm.g1_10001.options - Visual Studio Code [SSH: devcloud]"
@@ -337,6 +350,7 @@ func TestLineupCloseButtonLongTitle(t *testing.T) {
 		tile := s.testLineupLayout().tiles[i]
 		tt.Move(center(tile))
 		tt.Frame()
+		tt.Advance(500 * time.Millisecond)
 		tt.Frame()
 		x, y := tile.X+tile.W-lineupInset-1-8, tile.Y+lineupCaption/2
 		tt.Move(x, y)

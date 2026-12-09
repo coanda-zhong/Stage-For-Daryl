@@ -280,6 +280,10 @@ func (a *App) overviewDone(d *display) {
 // the stage of the display showing it, as a click on its card does; the
 // others go back as they were.
 func (a *App) closeOverviews(pick *ovTile) {
+	if pick != nil {
+		a.desktopHoldUntil = time.Time{}
+		a.minimizeGuardUntil = time.Time{}
+	}
 	for _, d := range a.displays {
 		o := d.ov
 		if o == nil || o.phase == ovHidden {
@@ -575,7 +579,7 @@ func (o *overview) close(pick *ovTile) {
 			t.home = false
 			continue
 		}
-		t.home = !a.settings.HideInactive || d.model.OnStage(t.w.App)
+		t.home = (!a.settings.HideInactive && !t.w.Iconic) || d.model.OnStage(t.w.App)
 		if !t.home {
 			into = append(into, t.w)
 		}
@@ -657,10 +661,19 @@ func (o *overview) land() {
 	var back []winapi.HWND
 	var came []catalog.Window
 	for _, t := range order {
-		if t.home && a.park.IsParked(t.w.HWND) {
+		if !t.home {
+			continue
+		}
+		if a.park.IsParked(t.w.HWND) {
 			// The overview showed it arrive; DWM would fade it in again.
 			winapi.SetTransitionsDisabled(t.w.HWND, true)
 			back = append(back, t.w.HWND)
+			came = append(came, t.w)
+		} else if winapi.IsIconic(t.w.HWND) {
+			winapi.SetTransitionsDisabled(t.w.HWND, true)
+			if t.w.HWND != o.focus {
+				winapi.ShowNoActivate(t.w.HWND)
+			}
 			came = append(came, t.w)
 		}
 	}

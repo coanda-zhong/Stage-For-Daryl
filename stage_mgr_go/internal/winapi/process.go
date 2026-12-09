@@ -166,10 +166,22 @@ func AllowAnyForeground() {
 
 var procSendInput = user32.NewProc("SendInput")
 
-// emptyInput sends a mouse input that neither moves nor clicks.
+// mouseInput is an INPUT of type INPUT_MOUSE (0): 40 bytes on 64-bit Windows.
+type mouseInput struct {
+	typ       uint32
+	_         uint32
+	dx, dy    int32
+	mouseData uint32
+	flags     uint32
+	time      uint32
+	_         uint32
+	extra     uintptr
+}
+
+// emptyInput sends a mouse input that neither moves nor clicks, tagged with
+// maskTag so our own mouse hooks can ignore it while still accepting clicks
+// injected by remote-desktop tools (UU Remote, Parsec, ToDesk, RustDesk).
 func emptyInput() {
-	// INPUT with type INPUT_MOUSE (0) and a zeroed MOUSEINPUT: 40 bytes on
-	// 64-bit Windows.
-	var in [40]byte
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in))
+	in := mouseInput{extra: maskTag}
+	procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 }
