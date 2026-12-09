@@ -175,6 +175,7 @@ type App struct {
 	displays []*display // primary first
 	windows  []catalog.Window
 	seen     map[winapi.HWND]time.Time   // when a window was first listed
+	prevApp  map[winapi.HWND]string      // last observed w.App per window, for late AppUserModelID rekeying
 	lost     map[winapi.HWND]time.Time   // when a window was first seen off every display, unparked
 	warming  map[winapi.HWND]winapi.Rect // iconic windows temporarily off-screen for thumbnail warmup
 	warmed   map[winapi.HWND]bool        // iconic windows already warmed once while minimized
@@ -225,9 +226,13 @@ type App struct {
 	unhookMinButton    func()
 	unhookWinDesktop   func()
 	unhookDesktopClick func()
+	unhookFlash        func()
 	// unhookWinTab gives Win+Tab back to Task View, while the overview
 	// has it (events.go).
 	unhookWinTab func()
+	// flashing holds the timestamp when a background window last triggered
+	// HSHELL_FLASH on the taskbar, cleared when switched to or closed.
+	flashing map[winapi.HWND]time.Time
 	// desktopHoldUntil suppresses automatic stage refill briefly after Win+D
 	// or a desktop click clears windows.
 	desktopHoldUntil time.Time
@@ -739,19 +744,57 @@ func (a *App) refresh() {
 		prevSeen[h] = true
 	}
 	alive := map[winapi.HWND]bool{}
+	if a.prevApp == nil {
+		a.prevApp = map[winapi.HWND]string{}
+	}
+	rekeyed := map[string]string{}
+	stillHasApp := map[string]bool{}
+	for _, w := range a.windows {
+		stillHasApp[w.App] = true
+	}
 	for _, w := range a.windows {
 		alive[w.HWND] = true
 		if _, ok := a.seen[w.HWND]; !ok {
 			a.seen[w.HWND] = now
 		}
+		if old, ok := a.prevApp[w.HWND]; ok && old != "" && old != w.App {
+			rekeyed[old] = w.App
+		}
+		a.prevApp[w.HWND] = w.App
 		if !w.Iconic {
 			delete(a.warmed, w.HWND)
+		}
+	}
+	if len(rekeyed) > 0 {
+		for _, d := range a.displays {
+			if !a.managed(d) {
+				continue
+			}
+			d.model.Rekey(func(app string) []string {
+				if next, ok := rekeyed[app]; ok {
+					if stillHasApp[app] {
+						return []string{app, next}
+					}
+					return []string{next}
+				}
+				return []string{app}
+			}, now)
 		}
 	}
 	for h := range a.seen {
 		if !alive[h] {
 			delete(a.seen, h)
+			delete(a.prevApp, h)
 			delete(a.warmed, h)
+		}
+	}
+	if len(a.flashing) > 0 {
+		fg := winapi.Foreground()
+		fgRoot := catalog.RootOwner(fg)
+		for h := range a.flashing {
+			if !alive[h] || h == fg || h == fgRoot {
+				delete(a.flashing, h)
+			}
 		}
 	}
 	a.trackAndFixDrift(prevSeen)
@@ -813,6 +856,7 @@ func (a *App) refresh() {
 		}
 		for _, s := range d.sets {
 			for _, w := range s.stacked() {
+				a.media.icon(w)
 				st := a.media.still(w.HWND)
 				if !w.Iconic && st == nil && time.Since(a.media.tried[w.HWND]) > 3*time.Second {
 					want = append(want, w.HWND)

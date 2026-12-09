@@ -66,6 +66,7 @@ func (a *App) switchStage(d *display, next []string, focus winapi.HWND, activate
 // take over from that one.
 func (a *App) start(r *switchRequest) {
 	d, next, focus, activate, followed := r.d, r.next, r.focus, r.activate, r.followed
+	a.clearAppsFlash(next)
 	// Not one gone since the request was queued (live, as the capture
 	// callback asks): a switch on a display no longer of ours, as one
 	// unplugged or given up in the settings, would act on its stale

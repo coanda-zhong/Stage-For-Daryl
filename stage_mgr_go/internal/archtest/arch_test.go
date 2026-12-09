@@ -165,7 +165,7 @@ func TestWordsGoThroughI18n(t *testing.T) {
 // to clear.
 func TestHooksSyncTogether(t *testing.T) {
 	// installers are the winapi functions that take a hook.
-	installers := regexp.MustCompile(`^Hook(WinTab|WinDesktop|DesktopClick|MinButton)$`)
+	installers := regexp.MustCompile(`^Hook(WinTab|WinDesktop|DesktopClick|MinButton|ShellFlash)$`)
 	synced := map[string]bool{}    // sync* methods syncHooks calls, anywhere.
 	syncers := map[string]string{} // sync* method -> where it is declared.
 	for _, f := range sources(t) {

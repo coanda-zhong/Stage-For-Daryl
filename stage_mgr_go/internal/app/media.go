@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/png"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -392,13 +393,20 @@ func (m *media) forget(alive map[winapi.HWND]bool) {
 	}
 }
 
-// iconKey is what the icon of a window's app is kept by: its program, as
-// the windows of an app split into cards of their own share one.
+// iconKey is what the icon of a window's app is kept by: its program/profile
+// key plus any window-specific icon resource or dynamic badged HICON handle.
 func iconKey(w catalog.Window) string {
-	if w.Program != "" {
-		return w.Program
+	base := w.Program
+	if base == "" {
+		base = w.App
 	}
-	return w.App
+	if w.IconRes != "" {
+		return base + "|res:" + w.IconRes
+	}
+	if w.CustomIcon != 0 {
+		return base + "|hicon:" + strconv.FormatUint(uint64(w.CustomIcon), 16)
+	}
+	return base
 }
 
 // cachedIcon returns the icon of a window's app if it is loaded.
@@ -407,21 +415,40 @@ func (m *media) cachedIcon(w catalog.Window) *ui.Bitmap { return m.icons[iconKey
 // icon returns the icon of an app, loading it on first use. Main thread:
 // the shell draws icons there, in a few milliseconds each.
 func (m *media) icon(w catalog.Window) *ui.Bitmap {
-	if b, ok := m.icons[iconKey(w)]; ok {
+	key := iconKey(w)
+	if b, ok := m.icons[key]; ok {
 		return b
 	}
 	var img *image.NRGBA
-	// A packaged app, as Calculator or Photos, keeps its icon among its
-	// package's assets: its executable holds none, and the shell then draws
-	// the generic one for programs. Ask for what the Start menu and the
-	// taskbar show for the app instead. The frame of a suspended UWP app
-	// has no hosted process, so its ID is read off the window.
-	id := winapi.PackageAppID(w.PID)
-	if id == "" && w.Exe == "" {
-		id = winapi.WindowAppID(w.HWND)
+	// 1. Per-window RelaunchIconResource (e.g. Chrome/Edge profile .ico with
+	// profile badge or PWA icon) matches the exact native taskbar icon at 256px.
+	if w.IconRes != "" {
+		img = winapi.ExtractIconResource(w.IconRes, 256)
+		if img == nil {
+			if p, _ := winapi.ParseIconResource(w.IconRes); p != "" {
+				img = shellIcon(p)
+			}
+		}
 	}
-	if id != "" {
-		img = shellIcon(`shell:AppsFolder\` + id)
+	// 2. Dynamic per-window WM_SETICON override (e.g. fingerprint browsers
+	// drawing [1] / [3] profile badges or dynamic profile avatars).
+	if img == nil && w.CustomIcon != 0 {
+		img = winapi.CustomWindowIcon(w.HWND)
+	}
+	// 3. A packaged app, as Calculator or Photos, keeps its icon among its
+	// package's assets: its executable holds none, and the shell then draws
+	// the generic one for programs.
+	if img == nil {
+		id := winapi.PackageAppID(w.PID)
+		if id == "" && w.Exe == "" {
+			id = w.AppID
+			if id == "" {
+				id = winapi.WindowAppID(w.HWND)
+			}
+		}
+		if id != "" {
+			img = shellIcon(`shell:AppsFolder\` + id)
+		}
 	}
 	if img == nil && w.Exe != "" {
 		// The program's own icon, drawn from its largest image: the shell
@@ -439,7 +466,10 @@ func (m *media) icon(w catalog.Window) *ui.Bitmap {
 	if img != nil {
 		b = ui.NewBitmap(trimIcon(img))
 	}
-	m.icons[iconKey(w)] = b
+	if len(m.icons) > 256 {
+		clear(m.icons)
+	}
+	m.icons[key] = b
 	return b
 }
 

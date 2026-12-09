@@ -191,6 +191,8 @@ var en = Strings{
 	MarkPreviousDesc:    "After you switch stages, the card of the apps that just left the stage gets a dashed outline, so when you are done elsewhere you can see at a glance what you were in the middle of.",
 	ShowCloseButton:     "Show close button",
 	ShowCloseButtonDesc: "Show a close button when hovering over sidebar cards or stage window thumbnails. When off, you can still close windows from the context menu.",
+	FlashBadge:          "App alert badge",
+	FlashBadgeDesc:      "Show a subtle red dot on a sidebar card's app icon when a background window flashes on the taskbar (pulses gently for 2s, then stays still until you switch to it).",
 
 	Settings: "Settings…",
 	Restart:  "Restart",

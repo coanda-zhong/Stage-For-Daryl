@@ -254,6 +254,7 @@ type Strings struct {
 	// left, which MarkPreviousDesc explains.
 	MarkPrevious, MarkPreviousDesc       string
 	ShowCloseButton, ShowCloseButtonDesc string
+	FlashBadge, FlashBadgeDesc           string
 	// AllStages names the strip listing the stage's own card as well, which
 	// keeps the cards in their places; its card shows with the Opacity above
 	// and Grayscale.

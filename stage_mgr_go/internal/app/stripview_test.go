@@ -1,6 +1,7 @@
 package app
 
 import (
+	"image"
 	"slices"
 	"testing"
 	"time"
@@ -413,5 +414,42 @@ func TestSplitWindowCard(t *testing.T) {
 	tt.Frame()
 	if len(*got) != 1 || (*got)[0] != (request{actKeepTogether, "mail"}) {
 		t.Fatalf("requests %v", *got)
+	}
+}
+
+// A flashing background window draws a subtle coral-red dot on its card's app
+// icon, pulses briefly for flashPulseDuration, and then settles with zero idle
+// frames requested; turning FlashBadge off or clearing the flash removes it.
+func TestCardFlashBadge(t *testing.T) {
+	s, _, tt := testStrip(t)
+	g := s.d.sets[0]
+	w := g.apps[0].front()
+	s.a.media.icons[iconKey(w)] = ui.NewBitmap(image.NewNRGBA(image.Rect(0, 0, 32, 32)))
+	s.a.flashing = map[winapi.HWND]time.Time{w.HWND: tt.Now()}
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatal("alert badge did not animate during initial pulse window")
+	}
+	tt.Advance(flashPulseDuration + 200*time.Millisecond)
+	tt.Frame()
+	if tt.FramePending() {
+		t.Fatal("alert badge kept requesting frames after settling into static dot")
+	}
+	box := s.d.layout.cards[0]
+	local := ui.Rect{W: box.W, H: box.H}
+	row := iconRow(g.stack(local, false)[0], local, 1, float32(s.a.settings.IconScale), false)
+	ir := row[0]
+	dot := min(max(ir.W*0.30, 8), 12)
+	cx := int(box.X + ir.X + ir.W - dot*0.25)
+	cy := int(box.Y + ir.Y + dot*0.25)
+	c := tt.Image().RGBAAt(cx, cy)
+	if c.R < 200 || c.G > 110 || c.B > 110 {
+		t.Fatalf("expected coral-red alert dot at (%d,%d), got %v", cx, cy, c)
+	}
+	s.a.settings.FlashBadge = false
+	tt.Frame()
+	c2 := tt.Image().RGBAAt(cx, cy)
+	if c2.R > 200 && c2.G < 110 && c2.B < 110 {
+		t.Fatalf("alert dot still visible at (%d,%d) after FlashBadge turned off: %v", cx, cy, c2)
 	}
 }

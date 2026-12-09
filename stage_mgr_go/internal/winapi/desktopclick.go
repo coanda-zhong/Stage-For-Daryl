@@ -18,14 +18,15 @@ const (
 
 // DesktopClick is a non-drag left mouse click captured by HookDesktopClick.
 type DesktopClick struct {
-	DownPt      Point
-	UpPt        Point
-	Time        uint32
-	DownTop     HWND
-	DownTopRect Rect
-	DownFg      HWND
-	DownPopup   bool
-	UpTop       HWND
+	DownPt         Point
+	UpPt           Point
+	Time           uint32
+	DownTop        HWND
+	DownTopRect    Rect
+	DownFg         HWND
+	DownDesktopSel int
+	DownPopup      bool
+	UpTop          HWND
 }
 
 // DoubleClickTime returns the system double-click window in milliseconds,
@@ -43,26 +44,28 @@ func DoubleClickTime() uint32 {
 // click events while rejecting drags and long presses. All fields are touched
 // only on the hook thread.
 type desktopClickGesture struct {
-	downValid   bool
-	downPt      Point
-	downTime    uint32
-	downTop     HWND
-	downTopRect Rect
-	downFg      HWND
-	downPopup   bool
+	downValid      bool
+	downPt         Point
+	downTime       uint32
+	downTop        HWND
+	downTopRect    Rect
+	downFg         HWND
+	downDesktopSel int
+	downPopup      bool
 }
 
 func (g *desktopClickGesture) reset() {
 	*g = desktopClickGesture{}
 }
 
-func (g *desktopClickGesture) down(pt Point, at uint32, top HWND, topRect Rect, fg HWND, popup bool) {
+func (g *desktopClickGesture) down(pt Point, at uint32, top HWND, topRect Rect, fg HWND, desktopSel int, popup bool) {
 	g.downValid = true
 	g.downPt = pt
 	g.downTime = at
 	g.downTop = top
 	g.downTopRect = topRect
 	g.downFg = fg
+	g.downDesktopSel = desktopSel
 	g.downPopup = popup
 }
 
@@ -70,7 +73,7 @@ func (g *desktopClickGesture) up(pt Point, at uint32, top HWND) (DesktopClick, b
 	if !g.downValid {
 		return DesktopClick{}, false
 	}
-	downPt, downTime, downTop, downTopRect, downFg, downPopup := g.downPt, g.downTime, g.downTop, g.downTopRect, g.downFg, g.downPopup
+	downPt, downTime, downTop, downTopRect, downFg, downDesktopSel, downPopup := g.downPt, g.downTime, g.downTop, g.downTopRect, g.downFg, g.downDesktopSel, g.downPopup
 	g.downValid = false
 	if abs32(pt.X-downPt.X) > desktopDragSlop || abs32(pt.Y-downPt.Y) > desktopDragSlop {
 		return DesktopClick{}, false
@@ -79,14 +82,15 @@ func (g *desktopClickGesture) up(pt Point, at uint32, top HWND) (DesktopClick, b
 		return DesktopClick{}, false
 	}
 	return DesktopClick{
-		DownPt:      downPt,
-		UpPt:        pt,
-		Time:        at,
-		DownTop:     downTop,
-		DownTopRect: downTopRect,
-		DownFg:      downFg,
-		DownPopup:   downPopup,
-		UpTop:       top,
+		DownPt:         downPt,
+		UpPt:           pt,
+		Time:           at,
+		DownTop:        downTop,
+		DownTopRect:    downTopRect,
+		DownFg:         downFg,
+		DownDesktopSel: downDesktopSel,
+		DownPopup:      downPopup,
+		UpTop:          top,
 	}, true
 }
 
@@ -185,7 +189,11 @@ var desktopClickCallback = syscall.NewCallback(func(code, wParam uintptr, m *msl
 					topRect = WindowRect(top)
 				}
 				fg := Foreground()
-				desktopClick.gesture.down(m.Pt, m.Time, top, topRect, fg, IsPopupOrFlyoutOpenLockFree(top))
+				deskSel := 0
+				if fg == 0 || IsDesktopWindow(fg) {
+					deskSel = DesktopSelectedCountLockFree()
+				}
+				desktopClick.gesture.down(m.Pt, m.Time, top, topRect, fg, deskSel, IsPopupOrFlyoutOpenLockFree(top))
 			case wmLButtonUp:
 				if c, ok := desktopClick.gesture.up(m.Pt, m.Time, WindowFromPoint(m.Pt)); ok {
 					(*fn)(c)

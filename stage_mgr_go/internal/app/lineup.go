@@ -325,7 +325,13 @@ func (s *strip) lineTile(c *ui.Context, w catalog.Window, name string, i, n int,
 			if s.right() {
 				x = r.W - lineupInset - lineupIcon
 			}
-			ui.Image(c.Key("icon"), icon).Absolute().Left(x).Top(r.H-lineupInset-lineupIcon).Size(lineupIcon, lineupIcon)
+			ir := ui.Rect{X: x, Y: r.H - lineupInset - lineupIcon, W: lineupIcon, H: lineupIcon}
+			ui.Image(c.Key("icon"), icon).Absolute().Left(ir.X).Top(ir.Y).Size(ir.W, ir.H)
+			if !active && a.settings.FlashBadge {
+				if flashAt, ok := a.flashing[w.HWND]; ok {
+					alertBadge(c, ir, flashAt, fmt.Sprintf("line:%x", w.HWND))
+				}
+			}
 		}
 	})
 	return op, lifted

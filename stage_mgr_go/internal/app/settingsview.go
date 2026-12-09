@@ -693,6 +693,11 @@ func (sw *settingsWindow) stripPane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		})
+		f.row(c, tr.FlashBadge, tr.FlashBadgeDesc, func() {
+			if ui.Switch(c, &sw.s.FlashBadge).Changed() {
+				sw.apply()
+			}
+		})
 		// The stage's own card, listed in its slot, as a ghost.
 		f.row(c, tr.AllStages, "", func() {
 			if ui.Switch(c, &sw.s.AllStages).Changed() {

@@ -191,6 +191,8 @@ var zhHans = Strings{
 	MarkPreviousDesc:    "切换舞台后，刚离开舞台的那张卡片会套上虚线框。忙完别的再回来时，一眼就能看出之前在做什么。",
 	ShowCloseButton:     "显示关闭按钮",
 	ShowCloseButtonDesc: "悬停在侧边栏卡片或舞台窗口列表上时显示关闭按钮。关闭后仍可通过右键菜单关闭窗口。",
+	FlashBadge:          "应用消息提醒红点",
+	FlashBadgeDesc:      "微信、钉钉等后台应用在任务栏闪烁提醒时，在左侧卡片的应用图标右上角显示柔和红点（前 2 秒轻呼吸，随后静默常驻），切回该应用后自动消失。",
 
 	Settings: "设置…",
 	Restart:  "重启",

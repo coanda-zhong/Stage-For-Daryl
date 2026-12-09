@@ -5,6 +5,8 @@ package winapi
 import (
 	"image"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -258,6 +260,100 @@ type bitmap struct {
 	Planes     uint16
 	BitsPixel  uint16
 	Bits       uintptr
+}
+
+var procExpandEnvironmentStringsW = kernel32.NewProc("ExpandEnvironmentStringsW")
+
+func expandEnvWindows(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	src, err := syscall.UTF16PtrFromString(s)
+	if err != nil {
+		return s
+	}
+	n, _, _ := procExpandEnvironmentStringsW.Call(uintptr(unsafe.Pointer(src)), 0, 0)
+	if n == 0 || n > 4096 {
+		return s
+	}
+	buf := make([]uint16, n)
+	if r, _, _ := procExpandEnvironmentStringsW.Call(uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(&buf[0])), n); r == 0 {
+		return s
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+// ParseIconResource splits a Windows icon resource specification such as
+// `C:\...\Google Profile.ico,0` or `"%ProgramFiles%\App\app.exe",-101` into
+// its expanded file path and icon index/resource ID.
+func ParseIconResource(res string) (path string, index int) {
+	s := strings.TrimSpace(res)
+	if s == "" {
+		return "", 0
+	}
+	if i := strings.LastIndex(s, ","); i > 0 {
+		if idx, err := strconv.Atoi(strings.TrimSpace(s[i+1:])); err == nil {
+			s = s[:i]
+			index = idx
+		}
+	}
+	s = strings.Trim(strings.TrimSpace(s), `"`)
+	return expandEnvWindows(s), index
+}
+
+// ExtractIconResource extracts an icon from a Windows resource specification
+// (such as PKEY_AppUserModel_RelaunchIconResource) at size by size pixels.
+func ExtractIconResource(res string, size int) *image.NRGBA {
+	path, index := ParseIconResource(res)
+	if path == "" {
+		return nil
+	}
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil
+	}
+	var hicon, id uintptr
+	n, _, _ := procPrivateExtractIconsW.Call(uintptr(unsafe.Pointer(p)), int32ToUintptr(int32(index)),
+		uintptr(size), uintptr(size), uintptr(unsafe.Pointer(&hicon)), uintptr(unsafe.Pointer(&id)), 1, 0)
+	if uint32(n) != 1 || hicon == 0 {
+		return nil
+	}
+	defer procDestroyIcon.Call(hicon)
+	return iconImage(hicon)
+}
+
+// CustomWindowIconHandle returns the window's explicit WM_GETICON HICON handle
+// only when the window overrides its window class default icon (as multi-profile
+// and fingerprint browsers do when badging taskbar icons), or 0 otherwise.
+func CustomWindowIconHandle(h HWND) uintptr {
+	const (
+		wmGetIcon   = 0x007F
+		iconSmall   = 0
+		iconBig     = 1
+		iconSmall2  = 2
+		gclpHIcon   = -14
+		gclpHIconSm = -34
+	)
+	clsBig, _, _ := procGetClassLongPtrW.Call(uintptr(h), int32ToUintptr(gclpHIcon))
+	clsSm, _, _ := procGetClassLongPtrW.Call(uintptr(h), int32ToUintptr(gclpHIconSm))
+	for _, kind := range []uintptr{iconBig, iconSmall2, iconSmall} {
+		var hicon uintptr
+		procSendMessageTimeoutW.Call(uintptr(h), wmGetIcon, kind, 0, smtoAbortIfHung, 50, uintptr(unsafe.Pointer(&hicon)))
+		if hicon != 0 && hicon != clsBig && hicon != clsSm {
+			return hicon
+		}
+	}
+	return 0
+}
+
+// CustomWindowIcon returns the custom per-window icon image when h overrides
+// its class icon via WM_SETICON, or nil if it uses the standard class icon.
+func CustomWindowIcon(h HWND) *image.NRGBA {
+	hicon := CustomWindowIconHandle(h)
+	if hicon == 0 {
+		return nil
+	}
+	return iconImage(hicon)
 }
 
 // WindowIcon returns the large icon a window shows in Alt+Tab, or nil.

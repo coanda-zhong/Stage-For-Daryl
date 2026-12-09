@@ -154,6 +154,9 @@ type Settings struct {
 	// ShowCloseButton shows the hover close button on sidebar cards and the
 	// stage window list.
 	ShowCloseButton bool `json:"showCloseButton"`
+	// FlashBadge shows a subtle alert dot on a sidebar card's app icon when a
+	// background window flashes on the taskbar (e.g. WeChat or DingTalk).
+	FlashBadge bool `json:"flashBadge"`
 	// GPU controls MyGo's renderer mode (auto, on, off), applied on launch.
 	GPU GPUMode `json:"gpu"`
 	// MinimizeToStrip sends the set on the stage to the strip when one of
@@ -294,6 +297,7 @@ func Default() Settings {
 		ClickDesktopMode:     DesktopClickSingle,
 		IncludeMinimized:   true,
 		ShowCloseButton:    false,
+		FlashBadge:         true,
 		GPU:                GPUAuto,
 		IconScale:          1,
 		Spacing:            20,

@@ -44,6 +44,112 @@ func (a *App) syncHooks() {
 	a.syncDesktopClick()
 	a.syncMinButton()
 	a.syncWinTab()
+	a.syncFlash()
+}
+
+func (a *App) wantsFlash() bool {
+	return a.settings.FlashBadge && !a.quitting && slices.ContainsFunc(a.displays, a.managed)
+}
+
+func (a *App) syncFlash() {
+	want := a.wantsFlash()
+	if want == (a.unhookFlash != nil) {
+		return
+	}
+	if !want {
+		a.unhookFlash()
+		a.unhookFlash = nil
+		if len(a.flashing) > 0 {
+			clear(a.flashing)
+			a.redraw()
+		}
+		return
+	}
+	unhook, err := winapi.HookShellFlash(func(h winapi.HWND) {
+		post(func() { a.onShellFlash(h) })
+	})
+	if err != nil {
+		log.Println("stagebar: watching taskbar flashes:", err)
+	} else {
+		a.unhookFlash = unhook
+	}
+}
+
+func (a *App) onShellFlash(h winapi.HWND) {
+	if !a.ready || a.quitting || !a.settings.FlashBadge || h == 0 {
+		return
+	}
+	root := catalog.RootOwner(h)
+	fg := winapi.Foreground()
+	fgRoot := catalog.RootOwner(fg)
+	if h == fg || root == fg || (root != 0 && root == fgRoot) {
+		return
+	}
+	match := func() (winapi.HWND, bool) {
+		for _, w := range a.windows {
+			if w.HWND == h || (root != 0 && w.HWND == root) {
+				return w.HWND, true
+			}
+		}
+		return 0, false
+	}
+	target, ok := match()
+	if !ok {
+		a.windows = a.cat.Windows()
+		target, ok = match()
+	}
+	if !ok {
+		return
+	}
+	if a.flashing == nil {
+		a.flashing = map[winapi.HWND]time.Time{}
+	}
+	a.flashing[target] = time.Now()
+	debugf("flash alert on %x (raw %x)", target, h)
+	a.redraw()
+}
+
+func (a *App) appFlashTime(g *group) (time.Time, bool) {
+	if !a.settings.FlashBadge || len(a.flashing) == 0 || g == nil {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	for _, w := range g.windows {
+		if at, ok := a.flashing[w.HWND]; ok && at.After(latest) {
+			latest = at
+		}
+	}
+	return latest, !latest.IsZero()
+}
+
+func (a *App) clearWindowFlash(h winapi.HWND) bool {
+	if len(a.flashing) == 0 || h == 0 {
+		return false
+	}
+	root := catalog.RootOwner(h)
+	removed := false
+	if _, ok := a.flashing[h]; ok {
+		delete(a.flashing, h)
+		removed = true
+	}
+	if root != 0 {
+		if _, ok := a.flashing[root]; ok {
+			delete(a.flashing, root)
+			removed = true
+		}
+	}
+	return removed
+}
+
+func (a *App) clearAppsFlash(apps []string) {
+	if len(a.flashing) == 0 || len(apps) == 0 {
+		return
+	}
+	for _, w := range a.windows {
+		if slices.Contains(apps, w.App) {
+			delete(a.flashing, w.HWND)
+		}
+	}
 }
 
 // Take Win+D and Win+M whenever at least one display is managed so showing the
@@ -358,7 +464,11 @@ func (a *App) pointHitsOwnChrome(d *display, pt winapi.Point) bool {
 // third-party wallpaper layers.
 func (a *App) classifyBlankClick(d *display, c winapi.DesktopClick) (blank, onStrip bool) {
 	if c.DownPopup {
-		traceClick("reject pt=%v: popup/flyout open at mouse-down (downTop=%#x)", c.UpPt, c.DownTop)
+		traceClick("reject pt=%v: popup/flyout/rename open at mouse-down (downTop=%#x)", c.UpPt, c.DownTop)
+		return false, false
+	}
+	if c.DownDesktopSel > 0 {
+		traceClick("reject pt=%v: desktop had %d selected icon(s) at mouse-down", c.UpPt, c.DownDesktopSel)
 		return false, false
 	}
 	if d.strip != nil && d.strip.visible && (d.strip.dragging || d.strip.holding || a.cardDrag != nil) {
@@ -410,6 +520,12 @@ func (a *App) classifyBlankClick(d *display, c winapi.DesktopClick) (blank, onSt
 			if _, listed := a.listed(fgRoot); !listed {
 				traceClick("reject pt=%v: mouse-down foreground was unlisted tool/drawer %#x %q class=%q",
 					c.UpPt, fgRoot, winapi.Title(fgRoot), winapi.ClassName(fgRoot))
+				return false, false
+			}
+			fgTop := winapi.Root(c.DownFg)
+			if fgTop != 0 && fgTop != fgRoot &&
+				(winapi.Style(fgRoot)&winapi.WsDisabled != 0 || winapi.ClassName(fgTop) == "#32770") {
+				traceClick("reject pt=%v: active modal dialog %#x on owner %#x", c.UpPt, fgTop, fgRoot)
 				return false, false
 			}
 		}
@@ -1158,8 +1274,9 @@ func (a *App) onForeground(h winapi.HWND) {
 		}
 	}
 	a.fg.prev = catalog.RootOwner(h)
-	if a.settings.StageList {
-		// The list of the stage's windows rings the one the user is in.
+	if a.clearWindowFlash(h) || a.settings.StageList {
+		// The list of the stage's windows rings the one the user is in, and
+		// any taskbar alert badge clears as soon as the user switches to it.
 		a.redraw()
 	}
 	debugf("foreground %x %q at %v iconic=%v parked=%v", h, winapi.ClassName(h), winapi.WindowRect(h), winapi.IsIconic(h), a.park.IsParked(catalog.RootOwner(h)))

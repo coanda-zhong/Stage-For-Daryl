@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/settings"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
@@ -25,6 +26,13 @@ type Window struct {
 	Program string
 	Exe     string
 	PID     uint32
+	// Taskbar identity and custom icon metadata read off the window handle,
+	// allowing separate browser profiles/PWAs/fingerprint environments to
+	// group and display their badged icons just like the native taskbar.
+	AppID       string
+	IconRes     string
+	DisplayName string
+	CustomIcon  uintptr
 	// Rect is the window rectangle, invisible resize borders included,
 	// and Frame the visible frame DWM draws. For minimized windows, both
 	// hold the restored screen rectangle.
@@ -82,10 +90,18 @@ type identity struct {
 	pid      uint32
 }
 
+type windowProps struct {
+	props      winapi.WindowAppProps
+	customIcon uintptr
+	firstSeen  time.Time
+	checkedAt  time.Time
+}
+
 // Catalog lists windows and remembers which app each process is.
 type Catalog struct {
 	self   uint32
 	apps   map[uint32]identity
+	wprops map[winapi.HWND]windowProps
 	filter map[string]bool
 	names  map[string]string
 	// Splits, when set, tells by its executable whether each window of an
@@ -104,7 +120,12 @@ type Catalog struct {
 // executable names, limits it to those apps, so that a test run leaves
 // the developer's own windows alone.
 func New() *Catalog {
-	c := &Catalog{self: uint32(os.Getpid()), apps: map[uint32]identity{}, names: map[string]string{}}
+	c := &Catalog{
+		self:   uint32(os.Getpid()),
+		apps:   map[uint32]identity{},
+		wprops: map[winapi.HWND]windowProps{},
+		names:  map[string]string{},
+	}
 	if f := os.Getenv("STAGEMANAGER_APP_FILTER"); f != "" {
 		c.filter = map[string]bool{}
 		for _, name := range strings.Split(f, ",") {
@@ -137,6 +158,11 @@ func (c *Catalog) Windows() []Window {
 	listed := make(map[winapi.HWND]bool, len(out))
 	for _, w := range out {
 		listed[w.HWND] = true
+	}
+	for h := range c.wprops {
+		if !listed[h] {
+			delete(c.wprops, h)
+		}
 	}
 	kept := out[:0]
 	for _, w := range out {
@@ -241,11 +267,53 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 	if c.filter != nil && !c.filter[settings.ExeName(id.exe)] {
 		return Window{}, false
 	}
-	w.App, w.Program, w.Exe, w.PID = id.key, id.key, id.exe, id.pid
+	wp := c.propsOf(h, class)
+	progKey := id.key
+	// Separate browser instances running under distinct main processes (e.g.
+	// isolated --user-data-dir fingerprint browser profiles) and windows with
+	// distinct taskbar AppUserModelIDs (e.g. Chrome/Edge profiles and PWAs),
+	// matching native Windows taskbar grouping.
+	if strings.HasPrefix(class, "Chrome_WidgetWin_") && id.pid != 0 {
+		progKey += "|pid:" + itoa(id.pid)
+	}
+	if class != applicationFrameClass && wp.props.AppID != "" {
+		progKey += "|appid:" + strings.ToUpper(wp.props.AppID)
+	} else if class != applicationFrameClass && wp.props.IconRes != "" {
+		progKey += "|iconres:" + strings.ToUpper(wp.props.IconRes)
+	}
+	w.App, w.Program, w.Exe, w.PID = progKey, progKey, id.exe, id.pid
+	w.AppID, w.IconRes, w.DisplayName, w.CustomIcon = wp.props.AppID, wp.props.IconRes, wp.props.DisplayName, wp.customIcon
 	if c.Splits != nil && c.Splits(id.exe) {
-		w.App = Unit(id.key, h)
+		w.App = Unit(progKey, h)
 	}
 	return w, true
+}
+
+func isBrowserWindowClass(class string) bool {
+	return strings.HasPrefix(class, "Chrome_WidgetWin_") || class == "MozillaWindowClass"
+}
+
+func (c *Catalog) propsOf(h winapi.HWND, class string) windowProps {
+	now := time.Now()
+	wp, ok := c.wprops[h]
+	if !ok {
+		wp.firstSeen = now
+	}
+	hasIdentity := wp.props.AppID != "" || wp.props.IconRes != "" || wp.customIcon != 0
+	// Poll eagerly while a brand-new window (<3s old) has not yet published
+	// its taskbar properties; otherwise refresh every 3s to stay lightweight.
+	refresh := !ok || (!hasIdentity && now.Sub(wp.firstSeen) < 3*time.Second) || now.Sub(wp.checkedAt) >= 3*time.Second
+	if refresh {
+		wp.props = winapi.WindowAppPropsOf(h)
+		if wp.props.IconRes == "" && (isBrowserWindowClass(class) || wp.props.AppID != "") {
+			wp.customIcon = winapi.CustomWindowIconHandle(h)
+		} else {
+			wp.customIcon = 0
+		}
+		wp.checkedAt = now
+		c.wprops[h] = wp
+	}
+	return wp
 }
 
 // resolve finds the app of a window. UWP windows are hosted by
@@ -284,6 +352,9 @@ func (c *Catalog) resolve(h winapi.HWND, class string, pid uint32) identity {
 // Name returns the name to show for an app: the product name of its
 // executable, else the executable's name, else a window's title.
 func (c *Catalog) Name(w Window) string {
+	if w.DisplayName != "" {
+		return w.DisplayName
+	}
 	if w.Exe == "" {
 		return w.Title
 	}

@@ -42,6 +42,7 @@ const (
 	gwlStyle    = -16
 	gwlExStyle  = -20
 
+	WsDisabled      = 0x08000000
 	WsExTopmost     = 0x00000008
 	WsExTransparent = 0x00000020
 	WsExToolWindow  = 0x00000080
@@ -227,6 +228,11 @@ func Root(h HWND) HWND {
 func Owner(h HWND) HWND {
 	r, _, _ := procGetWindow.Call(uintptr(h), gwOwner)
 	return HWND(r)
+}
+
+func Style(h HWND) uint32 {
+	r, _, _ := procGetWindowLongPtrW.Call(uintptr(h), uintptr(int32ToUintptr(gwlStyle)))
+	return uint32(r)
 }
 
 func ExStyle(h HWND) uint32 {

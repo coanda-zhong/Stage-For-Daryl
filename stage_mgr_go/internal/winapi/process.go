@@ -3,6 +3,7 @@
 package winapi
 
 import (
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -55,24 +56,20 @@ var (
 	procPropVariantClear            = ole32.NewProc("PropVariantClear")
 )
 
-// WindowAppID returns the AppUserModelID set on a window, which the taskbar
-// groups it by, or "" when it has none. ApplicationFrameHost sets the ID of
-// the app it hosts on its frames, so this names a UWP app even while it is
-// suspended and its process is not in the frame. COM must be initialized on
-// the calling thread, as it is on MyGo's main thread.
-func WindowAppID(h HWND) string {
-	iidIPropertyStore := syscall.GUID{Data1: 0x886d8eeb, Data2: 0x8cf2, Data3: 0x4446, Data4: [8]byte{0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}}
-	var store *comObject
-	if hr, _, _ := procSHGetPropertyStoreForWindow.Call(uintptr(h), uintptr(unsafe.Pointer(&iidIPropertyStore)), uintptr(unsafe.Pointer(&store))); int32(hr) < 0 || store == nil {
-		return ""
-	}
-	defer store.release()
-	// PKEY_AppUserModel_ID.
+// WindowAppProps holds per-window taskbar identity properties set via
+// SHGetPropertyStoreForWindow (such as Chrome/Edge multi-profile windows,
+// PWAs, and multi-account browsers).
+type WindowAppProps struct {
+	AppID       string
+	IconRes     string
+	DisplayName string
+}
+
+func readPropString(store *comObject, fmtid syscall.GUID, pid uint32) string {
 	key := struct {
 		fmtid syscall.GUID
 		pid   uint32
-	}{syscall.GUID{Data1: 0x9f4c2855, Data2: 0x9f79, Data3: 0x4b39, Data4: [8]byte{0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}}, 5}
-	// A PROPVARIANT: the type, three reserved words, then the value.
+	}{fmtid, pid}
 	var v struct {
 		vt       uint16
 		reserved [3]uint16
@@ -87,7 +84,37 @@ func WindowAppID(h HWND) string {
 	if v.vt != vtLPWSTR || v.ptr == nil {
 		return ""
 	}
-	return windowsString(v.ptr)
+	return strings.TrimSpace(windowsString(v.ptr))
+}
+
+// WindowAppPropsOf reads PKEY_AppUserModel_ID, RelaunchIconResource, and
+// RelaunchDisplayNameResource from h's window property store in one pass.
+func WindowAppPropsOf(h HWND) WindowAppProps {
+	iidIPropertyStore := syscall.GUID{Data1: 0x886d8eeb, Data2: 0x8cf2, Data3: 0x4446, Data4: [8]byte{0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}}
+	var store *comObject
+	if hr, _, _ := procSHGetPropertyStoreForWindow.Call(uintptr(h), uintptr(unsafe.Pointer(&iidIPropertyStore)), uintptr(unsafe.Pointer(&store))); int32(hr) < 0 || store == nil {
+		return WindowAppProps{}
+	}
+	defer store.release()
+	appModelFmt := syscall.GUID{Data1: 0x9f4c2855, Data2: 0x9f79, Data3: 0x4b39, Data4: [8]byte{0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}}
+	p := WindowAppProps{
+		IconRes:     readPropString(store, appModelFmt, 3),
+		DisplayName: readPropString(store, appModelFmt, 4),
+		AppID:       readPropString(store, appModelFmt, 5),
+	}
+	if strings.HasPrefix(p.DisplayName, "@") || strings.HasPrefix(strings.ToLower(p.DisplayName), "ms-resource:") {
+		p.DisplayName = ""
+	}
+	return p
+}
+
+// WindowAppID returns the AppUserModelID set on a window, which the taskbar
+// groups it by, or "" when it has none. ApplicationFrameHost sets the ID of
+// the app it hosts on its frames, so this names a UWP app even while it is
+// suspended and its process is not in the frame. COM must be initialized on
+// the calling thread, as it is on MyGo's main thread.
+func WindowAppID(h HWND) string {
+	return WindowAppPropsOf(h).AppID
 }
 
 // windowsString reads a NUL-terminated UTF-16 string the system owns.

@@ -192,6 +192,8 @@ var zhHant = Strings{
 	MarkPreviousDesc:    "切換舞台後，剛離開舞台的那張卡片會加上虛線框。忙完別的再回來時，一眼就能看出先前在做什麼。",
 	ShowCloseButton:     "顯示關閉按鈕",
 	ShowCloseButtonDesc: "滑鼠移到側邊欄卡片或舞台視窗列表上時顯示關閉按鈕。關閉後仍可透過右鍵選單關閉視窗。",
+	FlashBadge:          "應用程式訊息提醒紅點",
+	FlashBadgeDesc:      "當背景應用程式在工作列閃爍提醒時，在側邊欄卡片圖示右上角顯示柔和紅點（前 2 秒微呼吸，隨後靜默常駐），切回該應用後自動消失。",
 
 	Settings: "設定…",
 	Restart:  "重新啟動",

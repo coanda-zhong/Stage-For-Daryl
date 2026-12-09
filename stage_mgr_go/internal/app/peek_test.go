@@ -23,6 +23,8 @@ func TestButtonCount(t *testing.T) {
 
 func TestButtonOf(t *testing.T) {
 	chrome := catalog.Window{Title: "AOEM : Code Review - Google Chrome", Exe: `C:\Program Files\Google\Chrome\Application\chrome.exe`, PID: 10}
+	chromeP5 := catalog.Window{Title: "Shopify Plus - Google Chrome", Exe: `C:\Program Files\Google\Chrome\Application\chrome.exe`, PID: 10, AppID: "Chrome.UserData.Profile5"}
+	chromeP9 := catalog.Window{Title: "New Tab - Google Chrome", Exe: `C:\Program Files\Google\Chrome\Application\chrome.exe`, PID: 10, AppID: "Chrome.UserData.Profile9"}
 	weixin := catalog.Window{Title: "微信", Exe: `C:\Program Files\Tencent\Weixin\Weixin.exe`, PID: 20}
 	idea := catalog.Window{Title: "NewKing – MailMgr.java", Exe: `C:\Users\me\AppData\Local\Programs\IntelliJ IDEA\bin\idea64.exe`, PID: 30}
 	tool := catalog.Window{Title: "search_xls_gui.exe", Exe: `D:\tools\search_xls_gui.exe`, PID: 0x20df4}
@@ -44,6 +46,9 @@ func TestButtonOf(t *testing.T) {
 		{winapi.TaskbarButton{Name: "search_xls_gui.exe - 1 个运行窗口", AppID: "*PID00020df4"}, chrome, "Google Chrome", false},
 		// A pinned app without windows has no thumbnails.
 		{winapi.TaskbarButton{Name: "Microsoft Edge 已固定", AppID: "MSEdge"}, chrome, "Google Chrome", false},
+		// Separate Chrome profiles stay distinct on taskbar hover even when titles both end in "- Google Chrome".
+		{winapi.TaskbarButton{Name: "Google Chrome - 1 个运行窗口", AppID: "Chrome.UserData.Profile5"}, chromeP5, "Google Chrome", true},
+		{winapi.TaskbarButton{Name: "Google Chrome - 1 个运行窗口", AppID: "Chrome.UserData.Profile5"}, chromeP9, "Google Chrome", false},
 	}
 	for _, c := range cases {
 		if got := buttonOf(c.button, c.w, c.name); got != c.want {

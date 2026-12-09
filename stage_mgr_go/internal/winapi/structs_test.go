@@ -31,6 +31,7 @@ func TestStructSizes(t *testing.T) {
 		{"MSLLHOOKSTRUCT", unsafe.Sizeof(msllHookStruct{}), 32},
 		{"KBDLLHOOKSTRUCT", unsafe.Sizeof(kbdllHookStruct{}), 24},
 		{"GUITHREADINFO", unsafe.Sizeof(guiThreadInfo{}), 72},
+		{"WNDCLASSEXW", unsafe.Sizeof(wndClassExW{}), 80},
 		{"BITMAPINFOHEADER", unsafe.Sizeof(bitmapInfoHeader{}), 40},
 		{"ICONINFO", unsafe.Sizeof(iconInfo{}), 32},
 		{"BITMAP", unsafe.Sizeof(bitmap{}), 32},

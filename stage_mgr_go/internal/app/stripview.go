@@ -1,6 +1,7 @@
 package app
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -128,7 +129,40 @@ var (
 	// closer, the more the side turned from the eye shrinks.
 	badgeTurn        = float32(0.5)
 	badgePerspective = float32(160)
+	// flashPulseDuration is how long a new app alert dot pulses gently to catch
+	// peripheral vision before settling into a calm, static dot with 0% idle redraws.
+	flashPulseDuration = 2200 * time.Millisecond
+	alertDotColor      = ui.RGB(255, 69, 58)
+	alertDotRing       = ui.RGBA(255, 255, 255, 0.92)
 )
+
+// alertBadge draws a subtle Apple-style coral-red notification dot on the
+// top-right corner of an app icon rect, with two gentle breathing pulses over
+// flashPulseDuration followed by a completely static resting dot.
+func alertBadge(c *ui.Context, iconRect ui.Rect, flashAt time.Time, key string) {
+	dot := min(max(iconRect.W*0.30, 8), 12)
+	x := iconRect.X + iconRect.W - dot*0.75
+	y := iconRect.Y - dot*0.25
+
+	var scale float32 = 1
+	var haloScale, haloOp float32
+	if elapsed := c.Now().Sub(flashAt); elapsed >= 0 && elapsed < flashPulseDuration {
+		p := float64(elapsed) / float64(flashPulseDuration) * 2
+		frac := p - math.Floor(p)
+		wave := float32(math.Sin(frac * math.Pi))
+		scale = 1 + 0.14*wave
+		haloScale = 1 + 0.95*float32(frac)
+		haloOp = 0.55 * (1 - float32(frac))
+		c.AnimationFrame()
+	}
+	if haloOp > 0.01 {
+		ui.Box(c.Key(key+":halo")).Absolute().Left(x).Top(y).Size(dot, dot).
+			Radius(dot/2).Background(alertDotColor).Opacity(haloOp).Scale(haloScale, haloScale).PassThrough()
+	}
+	ui.Box(c.Key(key+":dot")).Absolute().Left(x).Top(y).Size(dot, dot).
+		Radius(dot/2).Background(alertDotColor).Border(1.5, alertDotRing).
+		Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.35)).Scale(scale, scale).PassThrough()
+}
 
 // checkIcon is the mark in the badge: a bold check, in the text color.
 var checkIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12.6l4.4 4.4 7.8-9"/></svg>`))
@@ -747,6 +781,11 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 				if icon := a.media.cachedIcon(g.apps[i].front()); icon != nil {
 					r := row[i]
 					ui.Image(c.Key(g.apps[i].app), icon).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H)
+					if !g.staged {
+						if flashAt, ok := a.appFlashTime(g.apps[i]); ok {
+							alertBadge(c, r, flashAt, g.apps[i].app)
+						}
+					}
 				}
 			}
 			// The name follows the icons toward the stage.

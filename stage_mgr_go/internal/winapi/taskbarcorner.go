@@ -68,6 +68,7 @@ func TaskbarCornerFree() bool {
 
 var (
 	procFindWindowW      = user32.NewProc("FindWindowW")
+	procFindWindowExW    = user32.NewProc("FindWindowExW")
 	procGetGUIThreadInfo = user32.NewProc("GetGUIThreadInfo")
 )
 
@@ -93,22 +94,111 @@ func findVisiblePopup(class string) HWND {
 	return h
 }
 
+// findDesktopListView locates the desktop's SysListView32 icon container
+// under Progman or a WorkerW host using lock-free FindWindowExW calls.
+func findDesktopListView() HWND {
+	defCls, _ := syscall.UTF16PtrFromString("SHELLDLL_DefView")
+	lvCls, _ := syscall.UTF16PtrFromString("SysListView32")
+	workerCls, _ := syscall.UTF16PtrFromString("WorkerW")
+
+	if shell := ShellWindow(); shell != 0 {
+		def, _, _ := procFindWindowExW.Call(uintptr(shell), 0, uintptr(unsafe.Pointer(defCls)), 0)
+		if def != 0 {
+			lv, _, _ := procFindWindowExW.Call(def, 0, uintptr(unsafe.Pointer(lvCls)), 0)
+			if lv != 0 {
+				return HWND(lv)
+			}
+		}
+	}
+	var w uintptr
+	for range 16 {
+		next, _, _ := procFindWindowExW.Call(0, w, uintptr(unsafe.Pointer(workerCls)), 0)
+		if next == 0 {
+			break
+		}
+		w = next
+		def, _, _ := procFindWindowExW.Call(w, 0, uintptr(unsafe.Pointer(defCls)), 0)
+		if def != 0 {
+			lv, _, _ := procFindWindowExW.Call(def, 0, uintptr(unsafe.Pointer(lvCls)), 0)
+			if lv != 0 {
+				return HWND(lv)
+			}
+		}
+	}
+	return 0
+}
+
+// IsDesktopEditingLockFree reports whether the desktop currently has an active
+// inline file/folder rename Edit box or blinking text caret (even if an IME
+// candidate window temporarily took foreground focus).
+func IsDesktopEditingLockFree() bool {
+	const (
+		guiCaretBlinking  = 0x0001
+		lvmGetEditControl = 0x1018
+	)
+	gti := guiThreadInfo{Size: uint32(unsafe.Sizeof(guiThreadInfo{}))}
+	if boolCall(procGetGUIThreadInfo, 0, uintptr(unsafe.Pointer(&gti))) {
+		if gti.Focus != 0 && IsDesktopWindow(gti.Focus) {
+			if ClassName(gti.Focus) == "Edit" || gti.Caret != 0 || gti.Flags&guiCaretBlinking != 0 {
+				return true
+			}
+		}
+	}
+	lv := findDesktopListView()
+	if lv == 0 {
+		return false
+	}
+	if _, tid := ProcessID(lv); tid != 0 {
+		sgti := guiThreadInfo{Size: uint32(unsafe.Sizeof(guiThreadInfo{}))}
+		if boolCall(procGetGUIThreadInfo, uintptr(tid), uintptr(unsafe.Pointer(&sgti))) {
+			if (sgti.Focus != 0 && ClassName(sgti.Focus) == "Edit") || sgti.Caret != 0 {
+				return true
+			}
+		}
+	}
+	var edit uintptr
+	ok, _, _ := procSendMessageTimeoutW.Call(uintptr(lv), lvmGetEditControl, 0, 0, smtoAbortIfHung, 15, uintptr(unsafe.Pointer(&edit)))
+	return ok != 0 && edit != 0
+}
+
+// DesktopSelectedCountLockFree returns how many desktop icons are currently
+// selected in Explorer's desktop SysListView32, or 0 if none / unresponsive.
+func DesktopSelectedCountLockFree() int {
+	lv := findDesktopListView()
+	if lv == 0 {
+		return 0
+	}
+	const lvmGetSelectedCount = 0x1032
+	var cnt uintptr
+	ok, _, _ := procSendMessageTimeoutW.Call(uintptr(lv), lvmGetSelectedCount, 0, 0, smtoAbortIfHung, 15, uintptr(unsafe.Pointer(&cnt)))
+	if ok == 0 {
+		return 0
+	}
+	return int(cnt)
+}
+
 // IsPopupOrFlyoutOpenLockFree reports whether any popup menu, dropdown, tray
-// hidden-icon overflow panel (^), Start menu, search, or notification/control
-// flyout is visibly open right now. It uses only direct Win32 queries without
-// mutexes so it is safe to call on the low-level mouse hook thread at
-// WM_LBUTTONDOWN before the click dismisses the popup.
+// hidden-icon overflow panel (^), Start menu, search, notification/control
+// flyout, desktop inline rename box, or window move/capture mode is active.
+// It uses only direct Win32 queries without mutexes so it is safe to call on
+// the low-level mouse hook thread at WM_LBUTTONDOWN before the click dismisses
+// the popup or commits the rename.
 func IsPopupOrFlyoutOpenLockFree(downTop HWND) bool {
 	const (
+		guiInMoveSize     = 0x0002
 		guiInMenuMode     = 0x0004
 		guiSystemMenuMode = 0x0008
 		guiPopupMenuMode  = 0x0010
 	)
 	gti := guiThreadInfo{Size: uint32(unsafe.Sizeof(guiThreadInfo{}))}
 	if boolCall(procGetGUIThreadInfo, 0, uintptr(unsafe.Pointer(&gti))) {
-		if gti.Flags&(guiInMenuMode|guiSystemMenuMode|guiPopupMenuMode) != 0 || gti.MenuOwner != 0 {
+		if gti.Flags&(guiInMoveSize|guiInMenuMode|guiSystemMenuMode|guiPopupMenuMode) != 0 ||
+			gti.MenuOwner != 0 || gti.MoveSize != 0 || gti.Capture != 0 {
 			return true
 		}
+	}
+	if IsDesktopEditingLockFree() {
+		return true
 	}
 	for _, cls := range []string{
 		"#32768",
