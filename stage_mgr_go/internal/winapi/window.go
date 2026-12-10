@@ -437,3 +437,24 @@ func SetExStyleBits(h HWND, add, remove uint32) {
 	ex := (ExStyle(h) | add) &^ remove
 	procSetWindowLongPtrW.Call(uintptr(h), uintptr(int32ToUintptr(gwlExStyle)), uintptr(ex))
 }
+
+// HideWindowRgn applies an empty 0x0 window region so a stubborn window that
+// refuses to leave the desktop (e.g. clamping WM_WINDOWPOSCHANGING back onto
+// the monitor edge) becomes completely invisible and click-through while
+// staying un-minimized and alive. On success Windows takes ownership of rgn.
+func HideWindowRgn(h HWND) bool {
+	rgn, _, _ := procCreateRectRgn.Call(0, 0, 0, 0)
+	if rgn == 0 {
+		return false
+	}
+	if r, _, _ := procSetWindowRgn.Call(uintptr(h), rgn, 1); r == 0 {
+		procDeleteObject.Call(rgn)
+		return false
+	}
+	return true
+}
+
+// ResetWindowRgn restores a window's default full-frame region.
+func ResetWindowRgn(h HWND) bool {
+	return boolCall(procSetWindowRgn, uintptr(h), 0, 1)
+}

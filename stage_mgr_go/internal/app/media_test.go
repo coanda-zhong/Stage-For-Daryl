@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/e1roy/stage_manager_for_windows/internal/catalog"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
+	"github.com/egoist/mygo/ui"
 )
 
 // TestCaptureAsksOnceAtATime: a window whose app does not answer holds the
@@ -47,5 +49,39 @@ func TestForgetDropsPending(t *testing.T) {
 	m.forget(map[winapi.HWND]bool{})
 	if m.pending[1] {
 		t.Error("a gone window is still counted as being captured")
+	}
+}
+
+func TestEvictIdleFlightsAndPruneIcons(t *testing.T) {
+	m := newMedia()
+	cardBmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 16)))
+	flyBmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 64, 64)))
+	now := time.Now()
+	m.stills[1] = &still{card: cardBmp, fly: flyBmp, flyBytes: 64 * 64 * 4, at: now.Add(-idleFlightTTL - time.Second)}
+	m.stills[2] = &still{card: cardBmp, fly: flyBmp, flyBytes: 64 * 64 * 4, at: now.Add(-5 * time.Second)}
+	m.flyBytes = 2 * 64 * 64 * 4
+	m.lastReclaim = now // avoid spawning async GC during unit test
+
+	freed := m.evictIdleFlights(now)
+	if freed != 64*64*4 {
+		t.Fatalf("freed %d bytes, want %d", freed, 64*64*4)
+	}
+	if m.stills[1].fly != cardBmp || !m.stills[1].flyDirty || m.stills[1].flyBytes != 0 {
+		t.Fatalf("idle still 1 not evicted cleanly: %+v", m.stills[1])
+	}
+	if m.stills[2].fly != flyBmp || m.stills[2].flyDirty {
+		t.Fatalf("recent still 2 should stay cached: %+v", m.stills[2])
+	}
+	if m.flyBytes != 64*64*4 {
+		t.Fatalf("flyBytes = %d, want %d", m.flyBytes, 64*64*4)
+	}
+
+	w1 := catalog.Window{HWND: 1, Program: "app1"}
+	w2 := catalog.Window{HWND: 2, Program: "app2"}
+	m.icons[iconKey(w1)] = cardBmp
+	m.icons[iconKey(w2)] = cardBmp
+	m.pruneIcons([]catalog.Window{w1})
+	if len(m.icons) != 1 || m.icons[iconKey(w1)] == nil {
+		t.Fatalf("pruneIcons left %d entries", len(m.icons))
 	}
 }

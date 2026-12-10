@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 
 	"github.com/egoist/mygo"
@@ -30,6 +31,9 @@ func applyGPUEnv(mode settings.GPUMode) {
 }
 
 func main() {
+	// Keep Go's heap overhead lean: window captures allocate transient ~8 MB
+	// RGBA buffers, and the default GOGC=100 retains up to 2x live memory.
+	debug.SetGCPercent(50)
 	dir := dataDir()
 	applyGPUEnv(settings.NewStore(dir).Load().GPU)
 	mygo.App.SetName("Stage For Daryl")

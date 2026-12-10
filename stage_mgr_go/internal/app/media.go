@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/catalog"
@@ -17,18 +20,23 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-// cardStillHeight is the most pixels a card needs of a window's height, and
-// liveCardHeight is the lighter height used for periodic background card refreshes.
+// cardStillHeight is the most pixels a sidebar card needs of a window's height
+// (2.5x-3x supersampled for 80-120px cards while cutting bitmap RAM ~68% vs 640px).
+// lowFlightHeight keeps Low-quality flight animations at true 640P.
+// idleFlightTTL evicts full-resolution flight bitmaps after inactivity so RAM
+// stays lean while hover prefetch and switch capture stay sharp at configured quality.
 const (
-	cardStillHeight = 640
-	liveCardHeight  = 440
+	cardStillHeight = 360
+	liveCardHeight  = 360
+	lowFlightHeight = 640
+	idleFlightTTL   = 25 * time.Second
 )
 
 // flyBudgets bound the memory the stills flights draw take, by quality.
 var flyBudgets = map[settings.Quality]int{
-	settings.Low:    128 << 20,
-	settings.Medium: 384 << 20,
-	settings.High:   1 << 30,
+	settings.Low:    32 << 20,
+	settings.Medium: 64 << 20,
+	settings.High:   128 << 20,
 }
 
 // stillHeight is how tall a window's flight still is for the chosen quality:
@@ -36,7 +44,7 @@ var flyBudgets = map[settings.Quality]int{
 // When light is true on a HiDPI display (>100% scale), it scales down to DIPs.
 func stillHeight(h winapi.HWND, q settings.Quality, light bool) int {
 	if q == settings.Low {
-		return cardStillHeight
+		return lowFlightHeight
 	}
 	height := 0
 	if r := winapi.FrameBounds(h); r.H() > 0 {
@@ -47,13 +55,13 @@ func stillHeight(h winapi.HWND, q settings.Quality, light bool) int {
 		height = min(height, int(mon.Monitor.H()))
 	}
 	if scale := mon.Scale(); light && scale > 1 {
-		height = max(int(float64(height)/scale), cardStillHeight)
+		height = max(int(float64(height)/scale), lowFlightHeight)
 	}
 	if q == settings.Medium && height > 1080 {
 		height = 1080
 	}
 	if height <= 0 {
-		height = cardStillHeight
+		height = lowFlightHeight
 	}
 	return height
 }
@@ -81,7 +89,10 @@ type media struct {
 	icons   map[string]*ui.Bitmap // by app
 	sem     chan struct{}
 	// shoot takes a still; winapi.Capture, or a stand-in in tests.
-	shoot    func(h winapi.HWND, maxHeight int) *image.RGBA
+	shoot func(h winapi.HWND, maxHeight int) *image.RGBA
+	// skip, when set, reports windows that should not be re-captured right now
+	// (such as stubborn parked windows hidden via an empty 0x0 region).
+	skip     func(h winapi.HWND) bool
 	flyBytes int // what all the flight pictures take, against budget
 	budget   int
 	quality  settings.Quality
@@ -90,7 +101,9 @@ type media struct {
 	full bool
 	// light takes the stills windows fly with at the size they show in
 	// DIPs (settings.LightFlights).
-	light bool
+	light       bool
+	lastReclaim time.Time
+	reclaiming  atomic.Bool
 }
 
 func newMedia() *media {
@@ -141,7 +154,7 @@ func (m *media) needsFlightCapture(h winapi.HWND) bool {
 func (m *media) preview(ws []catalog.Window, redraw func()) {
 	var hs []winapi.HWND
 	for _, w := range ws {
-		if w.Iconic {
+		if w.Iconic || (m.skip != nil && m.skip(w.HWND)) {
 			continue
 		}
 		st := m.stills[w.HWND]
@@ -183,7 +196,9 @@ type shot struct {
 // capture would wait on it, holding one of the few slots, and every switch
 // away from it would take another until none was left for the others.
 func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done func()) {
-	hs = slices.DeleteFunc(slices.Clone(hs), func(h winapi.HWND) bool { return m.pending[h] || winapi.IsHung(h) })
+	hs = slices.DeleteFunc(slices.Clone(hs), func(h winapi.HWND) bool {
+		return m.pending[h] || (m.skip != nil && m.skip(h)) || winapi.IsHung(h)
+	})
 	if len(hs) == 0 {
 		if done != nil {
 			done()
@@ -256,7 +271,9 @@ func (m *media) capture(hs []winapi.HWND, full bool, timeout time.Duration, done
 // GDI without allocating full-resolution 1080p/4K bitmaps, marking flyDirty so
 // hovering or switching upgrades the flight image to the configured quality.
 func (m *media) captureCard(hs []winapi.HWND, done func()) {
-	hs = slices.DeleteFunc(slices.Clone(hs), func(h winapi.HWND) bool { return m.pending[h] || winapi.IsHung(h) })
+	hs = slices.DeleteFunc(slices.Clone(hs), func(h winapi.HWND) bool {
+		return m.pending[h] || (m.skip != nil && m.skip(h)) || winapi.IsHung(h)
+	})
 	if len(hs) == 0 {
 		if done != nil {
 			done()
@@ -366,8 +383,51 @@ func (m *media) trim() {
 			return
 		}
 		oldest.fly = oldest.card
+		oldest.flyDirty = m.full
 		m.flyBytes -= oldest.flyBytes
 		oldest.flyBytes = 0
+	}
+}
+
+// evictIdleFlights drops full-resolution flight bitmaps that have been idle
+// for at least idleFlightTTL, keeping their lightweight card thumbnails intact.
+// Hover prefetch and switch captures automatically re-capture at configured
+// quality whenever the user interacts with the card again.
+func (m *media) evictIdleFlights(now time.Time) int {
+	freed := 0
+	for _, st := range m.stills {
+		if st.flyBytes > 0 && now.Sub(st.at) >= idleFlightTTL {
+			st.fly = st.card
+			st.flyDirty = m.full
+			m.flyBytes -= st.flyBytes
+			freed += st.flyBytes
+			st.flyBytes = 0
+		}
+	}
+	if freed > 0 && now.Sub(m.lastReclaim) >= 30*time.Second && m.reclaiming.CompareAndSwap(false, true) {
+		m.lastReclaim = now
+		go func() {
+			defer m.reclaiming.Store(false)
+			runtime.GC()
+			debug.FreeOSMemory()
+		}()
+	}
+	return freed
+}
+
+// pruneIcons drops cached icon bitmaps for windows/profiles no longer present.
+func (m *media) pruneIcons(ws []catalog.Window) {
+	if len(m.icons) == 0 || len(ws) == 0 {
+		return
+	}
+	keep := make(map[string]bool, len(ws))
+	for _, w := range ws {
+		keep[iconKey(w)] = true
+	}
+	for k := range m.icons {
+		if !keep[k] {
+			delete(m.icons, k)
+		}
 	}
 }
 

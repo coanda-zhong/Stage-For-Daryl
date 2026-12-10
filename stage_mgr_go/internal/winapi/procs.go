@@ -66,6 +66,7 @@ var (
 	procPrivateExtractIconsW     = user32.NewProc("PrivateExtractIconsW")
 	procGetWindowInfo            = user32.NewProc("GetWindowInfo")
 	procGetWindowRgn             = user32.NewProc("GetWindowRgn")
+	procSetWindowRgn             = user32.NewProc("SetWindowRgn")
 
 	procCreateRectRgn      = gdi32.NewProc("CreateRectRgn")
 	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")

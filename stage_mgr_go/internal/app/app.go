@@ -315,6 +315,7 @@ func Start(o Options) *App {
 	}
 	a.settings = a.store.Load()
 	a.gpuName = winapi.PrimaryGPU()
+	a.media.skip = a.park.IsClipped
 	a.media.apply(a.settings)
 	a.grouping = a.settings.Clone()
 	a.cat.Splits = func(exe string) bool { return a.grouping.Splits(exe) }
@@ -800,6 +801,8 @@ func (a *App) refresh() {
 	}
 	a.trackAndFixDrift(prevSeen)
 	a.media.forget(alive)
+	a.media.pruneIcons(a.windows)
+	a.media.evictIdleFlights(now)
 	a.rescueLost(now)
 	var want []winapi.HWND
 	var liveCards []winapi.HWND

@@ -57,10 +57,12 @@ const (
 )
 
 type parked struct {
-	Home  winapi.Rect  // the window rectangle it had on the desktop
-	Spot  winapi.Point // where it waits
-	Owner winapi.HWND  // the window it went with, for a dialog
-	At    time.Time
+	Home    winapi.Rect  // the window rectangle it had on the desktop
+	Spot    winapi.Point // where it waits
+	Owner   winapi.HWND  // the window it went with, for a dialog
+	At      time.Time
+	Clamped bool // app refused to leave the desktop and clamped its own edge
+	Clipped bool // empty 0x0 HRGN applied to hide the clamped edge cleanly
 }
 
 // Service parks and unparks windows. Use it from one goroutine.
@@ -102,6 +104,10 @@ func (s *Service) Close() { s.closed = true }
 
 // IsParked reports whether a window is parked.
 func (s *Service) IsParked(h winapi.HWND) bool { _, ok := s.parked[h]; return ok }
+
+// IsClipped reports whether a parked window currently uses an empty 0x0 region
+// fallback because its app refused to move completely off-screen.
+func (s *Service) IsClipped(h winapi.HWND) bool { return s.parked[h].Clipped }
 
 // Home returns where a parked window goes back to.
 func (s *Service) Home(h winapi.HWND) (winapi.Rect, bool) {
@@ -175,6 +181,9 @@ func (s *Service) unpark(h winapi.HWND) bool {
 	}
 	homes := s.homes(h)
 	for w, p := range homes {
+		if orig := s.parked[w]; orig.Clipped {
+			winapi.ResetWindowRgn(w)
+		}
 		delete(s.parked, w)
 		s.sendHome(w, p)
 	}
@@ -429,8 +438,11 @@ func (s *Service) Lift(h winapi.HWND) {
 		if s.lifted[w] {
 			continue
 		}
-		land(w, to)
 		p := s.parked[w]
+		if p.Clipped {
+			winapi.ResetWindowRgn(w)
+		}
+		land(w, to)
 		p.At = time.Now()
 		s.parked[w] = p
 		s.lifted[w] = true
@@ -442,6 +454,9 @@ func (s *Service) Lower() {
 	for w := range s.lifted {
 		if p, ok := s.parked[w]; ok {
 			move(w, p.Spot)
+			if p.Clipped {
+				winapi.HideWindowRgn(w)
+			}
 			p.At = time.Now()
 			s.parked[w] = p
 		}
@@ -466,6 +481,9 @@ func (s *Service) RestoreAll() {
 	}
 	for h, p := range to {
 		if winapi.IsWindow(h) {
+			if s.parked[h].Clipped {
+				winapi.ResetWindowRgn(h)
+			}
 			s.sendHome(h, p)
 			winapi.Redraw(h)
 		}
@@ -512,6 +530,7 @@ func (s *Service) ReparkVisible() int {
 		s.logf("repark %x %q from visible %v to %v", h, winapi.Title(h), r, spot)
 		p.Spot = spot
 		p.At = now
+		p.Clamped = false
 		s.parked[h] = p
 		moved++
 		changed = true
@@ -577,6 +596,11 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 			continue
 		}
 		if r.Left == p.Spot.X && r.Top == p.Spot.Y {
+			if p.Clamped {
+				// Already handled as a self-clamping app; do not ping-pong moves
+				// or rewrite the journal every tick.
+				continue
+			}
 			if !desk.Intersects(r) || !winapi.OnAnyMonitor(r) {
 				continue
 			}
@@ -593,16 +617,27 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 			continue
 		}
 		if winapi.MostlyOffscreen(r) {
-			// Some apps, QQ Music among them, will not leave the desktop and
-			// stop at its edge. The window is as parked as it gets: where it
-			// stopped is its spot, and its home stays.
+			// Some apps, QQ Music among them, clamp WM_WINDOWPOSCHANGING and
+			// stop at the monitor edge. Accept where it stopped (avoiding a
+			// move/save ping-pong) and clip its region to 0x0 so the peeking
+			// strip is invisible and click-through until Unpark/Lift/Restore.
 			s.logf("parked %x %q moved itself from %v to %v", h, winapi.Title(h), p.Spot, r)
 			p.Spot = winapi.Point{X: r.Left, Y: r.Top}
+			p.Clamped = true
+			if !p.Clipped && desk.Intersects(r) && winapi.OnAnyMonitor(r) {
+				if winapi.HideWindowRgn(h) {
+					p.Clipped = true
+					s.logf("clipped stubborn parked %x %q at %v", h, winapi.Title(h), r)
+				}
+			}
 			s.parked[h] = p
 			changed = true
 			continue
 		}
 		s.logf("parked %x %q escaped to %v", h, winapi.Title(h), r)
+		if p.Clipped {
+			winapi.ResetWindowRgn(h)
+		}
 		delete(s.parked, h)
 		changed = true
 		if p.Owner == 0 && winapi.OnAnyMonitor(r) {
@@ -675,6 +710,7 @@ func (s *Service) Recover() {
 	}
 	for _, e := range entries {
 		if h, p, ok := journalHome(e); ok {
+			winapi.ResetWindowRgn(h)
 			s.sendHome(h, p)
 			winapi.Redraw(h)
 		}
@@ -695,6 +731,7 @@ func Rescue(dir string) int {
 	n := 0
 	for _, e := range entries {
 		if h, p, ok := journalHome(e); ok {
+			winapi.ResetWindowRgn(h)
 			place(h, p)
 			winapi.Redraw(h)
 			n++
