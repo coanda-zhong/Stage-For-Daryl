@@ -413,3 +413,22 @@ func TestNoKeepTogetherStaysEmpty(t *testing.T) {
 		t.Fatalf("cleared list loaded as %q", got.KeepTogether)
 	}
 }
+
+func TestStripMargin(t *testing.T) {
+	if s := (Settings{StripMargin: "bogus"}).Normalize(); s.StripMargin != MarginWide {
+		t.Fatalf("invalid StripMargin normalized to %q", s.StripMargin)
+	}
+	if s := (Settings{}).Normalize(); s.StripMargin != MarginWide {
+		t.Fatalf("zero StripMargin normalized to %q", s.StripMargin)
+	}
+	for in, share := range map[StripMargin]float64{
+		MarginCompact: 0.62,
+		MarginNormal:  0.80,
+		MarginWide:    1.0,
+	} {
+		s := (Settings{StripMargin: in}).Normalize()
+		if s.StripMargin != in || s.StripMargin.ReserveShare() != share {
+			t.Fatalf("%q normalized to %q (share %v, want %v)", in, s.StripMargin, s.StripMargin.ReserveShare(), share)
+		}
+	}
+}

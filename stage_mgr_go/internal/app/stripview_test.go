@@ -439,9 +439,9 @@ func TestCardFlashBadge(t *testing.T) {
 	local := ui.Rect{W: box.W, H: box.H}
 	row := iconRow(g.stack(local, false)[0], local, 1, float32(s.a.settings.IconScale), false)
 	ir := row[0]
-	dot := min(max(ir.W*0.30, 8), 12)
-	cx := int(box.X + ir.X + ir.W - dot*0.25)
-	cy := int(box.Y + ir.Y + dot*0.25)
+	dot := min(max(ir.W*0.48, 9), 19)
+	cx := int(box.X + ir.X + ir.W - dot*0.15)
+	cy := int(box.Y + ir.Y + dot*0.15)
 	c := tt.Image().RGBAAt(cx, cy)
 	if c.R < 200 || c.G > 110 || c.B > 110 {
 		t.Fatalf("expected coral-red alert dot at (%d,%d), got %v", cx, cy, c)
@@ -451,5 +451,55 @@ func TestCardFlashBadge(t *testing.T) {
 	c2 := tt.Image().RGBAAt(cx, cy)
 	if c2.R > 200 && c2.G < 110 && c2.B < 110 {
 		t.Fatalf("alert dot still visible at (%d,%d) after FlashBadge turned off: %v", cx, cy, c2)
+	}
+}
+
+// Resting cards in compact fixed mode clamp their hover/hit bounds to their
+// visible tilted silhouette within the reserved band, so adjacent desktop
+// icons never wake a card prematurely; actually hovering the card expands the
+// hit bounds to follow the unfolded card, then shrinks back on exit.
+func TestDynamicCardHitRect(t *testing.T) {
+	s, _, tt := testStrip(t)
+	s.a.settings.StripMargin = settings.MarginCompact
+	tt.Frame()
+	reserveW := float32(200 * settings.MarginCompact.ReserveShare())
+	restHit := s.hits[0]
+	if restHit.X+restHit.W > reserveW+0.5 {
+		t.Fatalf("resting compact card hit %+v spilled past reserveW %v", restHit, reserveW)
+	}
+	// Pointing just outside the reserved area (where a desktop icon sits)
+	// must NOT wake the card or trigger s.over().
+	iconX, iconY := reserveW+8, restHit.Y+restHit.H/2
+	if s.over(winapi.Point{X: int32(iconX), Y: int32(iconY)}) {
+		t.Fatalf("s.over returned true at desktop icon (%v,%v) for resting hit %+v", iconX, iconY, restHit)
+	}
+	tt.Move(iconX, iconY)
+	tt.Frame()
+	if s.d.card("mail").over {
+		t.Fatal("pointing over adjacent desktop icon woke the resting card")
+	}
+	// Moving onto the visible card body wakes it and dynamically expands the hit rect.
+	cx, cy := restHit.X+restHit.W/2, restHit.Y+restHit.H/2
+	tt.Move(cx, cy)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	tt.Frame()
+	if !s.d.card("mail").over {
+		t.Fatal("moving onto visible card body did not wake it")
+	}
+	hoverHit := s.hits[0]
+	if hoverHit.W <= restHit.W+5 {
+		t.Fatalf("hovered hit %+v did not expand beyond resting hit %+v", hoverHit, restHit)
+	}
+	// Leaving the card shrinks its hit rect back within reserveW.
+	tt.Move(195, 10)
+	tt.Frame()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if s.d.card("mail").over {
+		t.Fatal("card stayed hovered after pointer left")
+	}
+	if afterHit := s.hits[0]; afterHit.X+afterHit.W > reserveW+0.5 {
+		t.Fatalf("hit %+v did not shrink back inside reserveW %v after exit", afterHit, reserveW)
 	}
 }

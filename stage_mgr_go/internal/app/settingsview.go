@@ -22,6 +22,7 @@ type settingsWindow struct {
 	win          *mygo.Window
 	s            settings.Settings
 	mode         int
+	margin       int
 	quality      int
 	preview      int
 	desktopClick int
@@ -92,6 +93,10 @@ func (sw *settingsWindow) load() {
 	if sw.s.Mode == settings.Floating {
 		sw.mode = 1
 	}
+	sw.margin = slices.Index(stripMargins, sw.s.StripMargin)
+	if sw.margin < 0 {
+		sw.margin = 2
+	}
 	sw.quality = slices.Index(qualities, sw.s.Quality)
 	if sw.quality < 0 {
 		sw.quality = 1
@@ -146,6 +151,9 @@ func (sw *settingsWindow) running() []*group {
 // minSettingsHeight keeps the window tall enough for the toolbar and a
 // few rows.
 const minSettingsHeight = 420
+
+// stripMargins are the choices of the gap-to-desktop control, in its order.
+var stripMargins = []settings.StripMargin{settings.MarginCompact, settings.MarginNormal, settings.MarginWide}
 
 // qualities are the choices of the quality control, in its order.
 var qualities = []settings.Quality{settings.Low, settings.Medium, settings.High}
@@ -619,6 +627,19 @@ func (sw *settingsWindow) stripPane(c *ui.Context, f form, tr *i18n.Strings) {
 					sw.widthTimer.Stop()
 				}
 				sw.widthTimer = after(180*time.Millisecond, sw.apply)
+			}
+		})
+		marginSubs := []string{tr.MarginCompactSub, tr.MarginNormalSub, tr.MarginWideSub}
+		marginOpts := []option{
+			{tr.MarginCompact, tr.MarginCompactDesc, sw.margin == 0},
+			{tr.MarginNormal, tr.MarginNormalDesc, sw.margin == 1},
+			{tr.MarginWide, tr.MarginWideDesc, sw.margin == 2},
+		}
+		mIdx := min(max(sw.margin, 0), len(marginSubs)-1)
+		f.rowAt(c, false, tr.StripMargin, marginSubs[mIdx], explain(tr.StripMarginDesc, marginOpts), func() {
+			if ui.Segmented(c, &sw.margin, tr.MarginCompact, tr.MarginNormal, tr.MarginWide).Changed() {
+				sw.s.StripMargin = stripMargins[sw.margin]
+				sw.apply()
 			}
 		})
 	})

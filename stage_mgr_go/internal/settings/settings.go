@@ -59,6 +59,32 @@ const (
 // Side is the edge of a display its strip keeps to.
 type Side string
 
+// StripMargin selects how much of the strip's width is reserved from Windows'
+// work area in Fixed mode, controlling the gap between cards and desktop icons
+// or maximized windows.
+type StripMargin string
+
+const (
+	// MarginCompact reserves 62% of the strip width (tight gap, max screen room).
+	MarginCompact StripMargin = "compact"
+	// MarginNormal reserves 80% of the strip width (balanced gap).
+	MarginNormal StripMargin = "normal"
+	// MarginWide reserves 100% of the strip width (default spacious gap).
+	MarginWide StripMargin = "wide"
+)
+
+// ReserveShare returns the fraction of Width reserved from the work area.
+func (m StripMargin) ReserveShare() float64 {
+	switch m {
+	case MarginCompact:
+		return 0.62
+	case MarginNormal:
+		return 0.80
+	default:
+		return 1.0
+	}
+}
+
 const (
 	// Left is where macOS keeps the strip.
 	Left Side = "left"
@@ -134,6 +160,9 @@ type Settings struct {
 	Mode Mode `json:"mode"`
 	// Width of a strip in DIPs.
 	Width float64 `json:"width"`
+	// StripMargin controls how tightly Windows' work area hugs the fixed strip
+	// (compact, normal, or wide/default).
+	StripMargin StripMargin `json:"stripMargin"`
 	// FlightSpeed is how fast windows fly from a card to the stage and
 	// back, as a multiple of the speed they had before it was a setting.
 	FlightSpeed float64 `json:"flightSpeed"`
@@ -291,6 +320,7 @@ func Default() Settings {
 		Mode:               Fixed,
 		FlightSpeed:        1,
 		Width:              200,
+		StripMargin:        MarginWide,
 		HideInactive:         true,
 		ClickDesktopClears:   true,
 		ClickDesktopRestores: true,
@@ -408,6 +438,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if s.PreviewMode != PreviewOnDemand && s.PreviewMode != Preview5s && s.PreviewMode != Preview2s {
 		s.PreviewMode = PreviewOnDemand
+	}
+	if s.StripMargin != MarginCompact && s.StripMargin != MarginNormal && s.StripMargin != MarginWide {
+		s.StripMargin = MarginWide
 	}
 	if s.ClickDesktopMode != DesktopClickSingle && s.ClickDesktopMode != DesktopClickDouble {
 		s.ClickDesktopMode = DesktopClickSingle

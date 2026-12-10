@@ -25,8 +25,9 @@ type strip struct {
 	hwnd winapi.HWND
 	bar  winapi.AppBar
 
-	rect     winapi.Rect // where the window is
-	placed   bool        // the side rect is on: true on the right
+	rect        winapi.Rect // where the window is (full canvas width)
+	reserveRect winapi.Rect // reserved AppBar band in Fixed mode (click-capture zone)
+	placed      bool        // the side rect is on: true on the right
 	barMon   winapi.Rect // last monitor reserved by AppBar
 	barWidth int32       // last physical width reserved by AppBar
 	barRight bool        // last edge reserved by AppBar
@@ -115,6 +116,15 @@ func newStrip(a *App, d *display) *strip {
 // right reports whether the strip keeps to its display's right edge.
 func (s *strip) right() bool { return s.a.right(s.d) }
 
+func (s *strip) reserveWidth(scale float64) int32 {
+	w := s.a.settings.Width
+	if s.a.settings.Mode == settings.Fixed {
+		rw := max(w*s.a.settings.StripMargin.ReserveShare(), 80)
+		w = min(rw, w)
+	}
+	return int32(math.Round(w * scale))
+}
+
 // place puts the window where the mode and the side want it: in a band of
 // the work area it reserves, or over that edge of the work area.
 func (s *strip) place() {
@@ -127,14 +137,22 @@ func (s *strip) place() {
 	mon := winapi.MonitorInfo(s.d.mon.Handle)
 	s.scale = mon.Scale()
 	width := int32(math.Round(s.a.settings.Width * s.scale))
-	var r winapi.Rect
+	reserveW := s.reserveWidth(s.scale)
+	var r, res winapi.Rect
 	if s.a.settings.Mode == settings.Fixed {
-		if !s.bar.Registered() || s.barMon != mon.Monitor || s.barWidth != width || s.barRight != right {
+		if !s.bar.Registered() || s.barMon != mon.Monitor || s.barWidth != reserveW || s.barRight != right {
 			s.lastBar = time.Now()
-			r = s.bar.Reserve(mon.Monitor, width, right)
-			s.barMon, s.barWidth, s.barRight = mon.Monitor, width, right
+			res = s.bar.Reserve(mon.Monitor, reserveW, right)
+			s.barMon, s.barWidth, s.barRight = mon.Monitor, reserveW, right
 		} else {
-			r = s.rect
+			res = s.reserveRect
+		}
+		// Keep the transparent layered strip window at full canvas width so
+		// hover zoom and app-name pills never clip; the excess transparent
+		// overflow outside reserveRect stays click-through in poll().
+		r = winapi.Rect{Left: res.Left, Top: res.Top, Right: res.Left + width, Bottom: res.Bottom}
+		if right {
+			r.Left, r.Right = res.Right-width, res.Right
 		}
 		s.shown = true
 	} else {
@@ -147,8 +165,9 @@ func (s *strip) place() {
 		if right {
 			r.Left, r.Right = mon.Work.Right-width, mon.Work.Right
 		}
+		res = r
 	}
-	s.rect, s.placed = r, right
+	s.rect, s.reserveRect, s.placed = r, res, right
 	debugf("strip %s placed %+v scale=%.2f shown=%v", s.d.mon.Device, r, s.scale, s.shown)
 	if s.shown && !s.visible {
 		s.win.ShowInactive()
@@ -300,7 +319,11 @@ func (s *strip) poll(cur winapi.Point, now time.Time) {
 	// window below, leaving the card unpressed and so impossible to drag.
 	// While the overview shows, it takes nothing, as the cards it shows do
 	// not: the overview's window is what the pointer is on.
-	band := s.visible && s.shown && !s.d.inOverview && s.rect.Contains(cur)
+	hitBand := s.reserveRect
+	if hitBand.Empty() {
+		hitBand = s.rect
+	}
+	band := s.visible && s.shown && !s.d.inOverview && hitBand.Contains(cur)
 	s.setClickThrough(!(band || inside || onList || s.dragging || s.holding))
 	s.setJoined(s.a.joinable(s.d, now))
 	s.approach(cur)
@@ -386,9 +409,8 @@ func (s *strip) hardEdge(p winapi.Point) bool {
 // overview's button: the strip takes the pointer there.
 func (s *strip) over(p winapi.Point) bool {
 	x, y := s.toLocal(p)
-	const slop = 6
 	for _, r := range s.hits {
-		if inside(r, x, y, slop) {
+		if inside(r, x, y, 0) {
 			return true
 		}
 	}

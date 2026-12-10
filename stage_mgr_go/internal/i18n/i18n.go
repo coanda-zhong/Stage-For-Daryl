@@ -122,6 +122,10 @@ type Strings struct {
 	Fixed, FixedDesc, Floating, FloatingDesc string
 	Width                                    string
 	WidthValue                               string // %.0f: DIPs
+	StripMargin, StripMarginDesc             string
+	MarginCompact, MarginCompactSub, MarginCompactDesc string
+	MarginNormal, MarginNormalSub, MarginNormalDesc    string
+	MarginWide, MarginWideSub, MarginWideDesc          string
 	IconSize, Spacing                        string
 	CardsAt                                  string // how far down the strip the cards sit, as a share
 	Tilt, TiltDesc, TiltOff                  string

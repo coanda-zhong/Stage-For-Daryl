@@ -138,14 +138,17 @@ func New() *Catalog {
 }
 
 // Windows lists application windows front-most first. Owned windows such
-// as dialogs are left out: they go wherever their owner goes.
+// as dialogs and compact browser extension/OAuth popups are left out so
+// they float above their browser without pushing it off the stage.
 func (c *Catalog) Windows() []Window {
 	fg := winapi.Foreground()
 	var out []Window
+	var classes []string
 	seen := map[uint32]bool{}
 	winapi.EnumWindows(func(h winapi.HWND) bool {
-		if w, ok := c.inspect(h, fg, false); ok {
+		if w, class, ok := c.inspect(h, fg, false); ok {
 			out = append(out, w)
+			classes = append(classes, class)
 			seen[w.PID] = true
 		}
 		return true
@@ -164,9 +167,30 @@ func (c *Catalog) Windows() []Window {
 			delete(c.wprops, h)
 		}
 	}
+	cands := make([]popupCandidate, len(out))
+	for i, w := range out {
+		c := popupCandidate{
+			hwnd:        w.HWND,
+			pid:         w.PID,
+			class:       classes[i],
+			appID:       w.AppID,
+			displayName: w.DisplayName,
+			iconic:      w.Iconic,
+		}
+		if strings.HasPrefix(c.class, "Chrome_WidgetWin_") {
+			c.zoomed = winapi.IsZoomed(w.HWND)
+			scale := winapi.MonitorInfo(winapi.MonitorFromRect(w.Frame)).Scale()
+			if scale < 1 {
+				scale = 1
+			}
+			c.dipW = float64(w.Frame.W()) / scale
+			c.dipH = float64(w.Frame.H()) / scale
+		}
+		cands[i] = c
+	}
 	kept := out[:0]
-	for _, w := range out {
-		if !ownedByListed(w.HWND, listed) {
+	for i, w := range out {
+		if !ownedByListed(w.HWND, listed) && !isBrowserPopup(cands[i], cands) {
 			w.Z = len(kept)
 			kept = append(kept, w)
 		}
@@ -181,12 +205,55 @@ func (c *Catalog) Movable() []winapi.HWND {
 	fg := winapi.Foreground()
 	var out []winapi.HWND
 	winapi.EnumWindows(func(h winapi.HWND) bool {
-		if _, ok := c.inspect(h, fg, true); ok {
+		if _, _, ok := c.inspect(h, fg, true); ok {
 			out = append(out, h)
 		}
 		return true
 	})
 	return out
+}
+
+type popupCandidate struct {
+	hwnd        winapi.HWND
+	pid         uint32
+	class       string
+	appID       string
+	displayName string
+	iconic      bool
+	zoomed      bool
+	dipW, dipH  float64
+}
+
+// isBrowserPopup reports whether c is a compact Chromium extension popout
+// (e.g. Bitwarden, MetaMask) or OAuth/login popup spawned alongside another
+// window of the same browser process. Excluding it lets the popup float over
+// the browser without evicting the browser from the stage or adding a card.
+func isBrowserPopup(c popupCandidate, all []popupCandidate) bool {
+	if !strings.HasPrefix(c.class, "Chrome_WidgetWin_") || c.pid == 0 || c.iconic || c.zoomed {
+		return false
+	}
+	if strings.Contains(strings.ToLower(c.appID), "_crx_") && c.dipW <= 680 && c.dipH <= 860 {
+		for _, o := range all {
+			if o.hwnd != c.hwnd && o.pid == c.pid && strings.HasPrefix(o.class, "Chrome_WidgetWin_") {
+				return true
+			}
+		}
+		return false
+	}
+	if c.dipW <= 600 && c.dipH <= 800 {
+		for _, o := range all {
+			if o.hwnd == c.hwnd || o.pid != c.pid || !strings.HasPrefix(o.class, "Chrome_WidgetWin_") {
+				continue
+			}
+			if o.dipW < 680 {
+				continue
+			}
+			if c.appID == "" || strings.EqualFold(c.appID, o.appID) || c.displayName == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ownedByListed(h winapi.HWND, listed map[winapi.HWND]bool) bool {
@@ -202,9 +269,9 @@ func ownedByListed(h winapi.HWND, listed map[winapi.HWND]bool) bool {
 
 // inspect tells whether a window is an application window, and floating
 // whether an always-on-top one counts.
-func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
+func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, string, bool) {
 	if !winapi.IsWindowVisible(h) || winapi.Root(h) != h {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	var overrideRect winapi.Rect
 	var overridden bool
@@ -215,36 +282,36 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 	// Minimized windows stay out unless IncludeMinimized asks for them, and
 	// never count in Movable (floating=true) so offscreen rescue ignores them.
 	if iconic && (floating || c.IncludeMinimized == nil || !c.IncludeMinimized()) {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	pid, _ := winapi.ProcessID(h)
 	if pid == 0 || pid == c.self {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	ex := winapi.ExStyle(h)
 	appWindow := ex&winapi.WsExAppWindow != 0
 	// Some apps show their main window as an owned tool window and opt in
 	// with WS_EX_APPWINDOW; genuine tool windows stay out.
 	if ex&winapi.WsExToolWindow != 0 && !appWindow {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	// Always-on-top utilities float above the stage. Overlays that take no
 	// focus never count, nor, floating, ones clicks go through: apps keep
 	// some of them off the desktop on purpose.
 	overlay := ex&winapi.WsExNoActivate != 0 && !appWindow || floating && ex&winapi.WsExTransparent != 0
 	if overlay || !floating && ex&winapi.WsExTopmost != 0 {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	if winapi.IsCloaked(h) {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	class := winapi.ClassName(h)
 	if excludedClasses[class] {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	title := strings.TrimSpace(winapi.Title(h))
 	if title == "" {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	w := Window{HWND: h, Title: title, Foreground: h == fg, Iconic: iconic}
 	if iconic {
@@ -254,18 +321,18 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 			r, _, ok = winapi.RestoredRect(h)
 		}
 		if !ok || r.W() < 40 || r.H() < 30 {
-			return Window{}, false
+			return Window{}, "", false
 		}
 		w.Rect, w.Frame = r, r
 	} else {
 		w.Rect, w.Frame = winapi.WindowRect(h), winapi.FrameBounds(h)
 		if w.Frame.W() < 40 || w.Frame.H() < 30 {
-			return Window{}, false
+			return Window{}, "", false
 		}
 	}
 	id := c.resolve(h, class, pid)
 	if c.filter != nil && !c.filter[settings.ExeName(id.exe)] {
-		return Window{}, false
+		return Window{}, "", false
 	}
 	wp := c.propsOf(h, class)
 	progKey := id.key
@@ -286,7 +353,7 @@ func (c *Catalog) inspect(h, fg winapi.HWND, floating bool) (Window, bool) {
 	if c.Splits != nil && c.Splits(id.exe) {
 		w.App = Unit(progKey, h)
 	}
-	return w, true
+	return w, class, true
 }
 
 func isBrowserWindowClass(class string) bool {

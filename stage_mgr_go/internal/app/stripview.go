@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/i18n"
+	"github.com/e1roy/stage_manager_for_windows/internal/settings"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 	"github.com/egoist/mygo/ui"
 )
@@ -140,9 +141,9 @@ var (
 // top-right corner of an app icon rect, with two gentle breathing pulses over
 // flashPulseDuration followed by a completely static resting dot.
 func alertBadge(c *ui.Context, iconRect ui.Rect, flashAt time.Time, key string) {
-	dot := min(max(iconRect.W*0.30, 8), 12)
-	x := iconRect.X + iconRect.W - dot*0.75
-	y := iconRect.Y - dot*0.25
+	dot := min(max(iconRect.W*0.48, 9), 19)
+	x := iconRect.X + iconRect.W - dot*0.65
+	y := iconRect.Y - dot*0.35
 
 	var scale float32 = 1
 	var haloScale, haloOp float32
@@ -213,7 +214,7 @@ func (s *strip) view(c *ui.Context) {
 	right := s.right()
 	// The cards keep below the list of the stage's windows.
 	staged := s.stageWindows()
-	line := layoutLineup(len(staged), w, h, right)
+	line := s.layoutLineup(len(staged), w, h)
 	l := s.cardLayout(len(d.sets), w, h, d.scroll, line.extent)
 	if d.scroll > l.maxScroll(h) {
 		d.scroll = l.maxScroll(h)
@@ -417,9 +418,35 @@ func (a *App) panel() panel {
 // place that reads what the layout depends on, so that the flights land
 // where view draws the cards, and reveal scrolls to where they are: a
 // setting added to the layout is added here, for all of them.
+func stripPadLeftFor(m settings.StripMargin) float32 {
+	switch m {
+	case settings.MarginCompact:
+		return 13
+	case settings.MarginNormal:
+		return 15
+	default:
+		return stripPadLeft
+	}
+}
+
 func (s *strip) cardLayout(n int, w, h, scroll, head float32) stripLayout {
 	a := s.a
-	return layoutStrip(n, w, h, scroll, float32(a.settings.Spacing), a.panel(), head, float32(a.settings.CardsAt), s.right())
+	pad := stripPadLeftFor(a.settings.StripMargin)
+	right := s.right()
+	l := layoutStripPad(n, w, h, scroll, float32(a.settings.Spacing), a.panel(), head, float32(a.settings.CardsAt), pad, right)
+	if len(l.cards) > 0 {
+		// Keep the bottom-corner app icon at least 3 DIPs off the screen
+		// bezel even when IconScale is large or the card lifts on hover.
+		iconSize := min(max(l.cards[0].H*0.34, 22), 52) * float32(a.settings.IconScale)
+		minPad := min(iconSize*0.24+3, max(w-l.cards[0].W-4, pad))
+		if delta := minPad - pad; delta > 0 {
+			shift := delta * turnSign(right)
+			for i := range l.cards {
+				l.cards[i].X += shift
+			}
+		}
+	}
+	return l
 }
 
 // restingLayout lays out a strip's cards as view last drew them, from the
@@ -495,8 +522,23 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 	if g.staged {
 		cursor = ui.CursorDefault
 	}
-	el := ui.Box(c.Key(g.key)).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).
-		Cursor(cursor).Transition(motion)
+	local := ui.Rect{W: box.W, H: box.H}
+	stack := g.stack(local, right)
+	row := iconRow(stack[0], local, len(g.apps), float32(a.settings.IconScale), right)
+	restTilt, hoverTilt := cardTilts(a.settings.Tilt)
+	hitDeg, hitLift, clampW := restTilt, float32(1), float32(0)
+	if st.over || st.dragging {
+		hitDeg, hitLift = hoverTilt, 1.045
+	} else if a.settings.Mode == settings.Fixed && a.settings.StripMargin != settings.MarginWide && d.viewW > 0 {
+		clampW = min(max(d.viewW*float32(a.settings.StripMargin.ReserveShare()), 80), d.viewW)
+	}
+	hitLocal := cardHitRect(stack, row, box, hitDeg, hitLift, right, clampW, d.viewW)
+	var hit ui.Rect
+	slot := ui.Box(c.Key(g.key)).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).
+		Transition(motion).PassThrough()
+	slot.Children(func() {
+		el := ui.Box(c.Key("card")).Absolute().Left(hitLocal.X).Top(hitLocal.Y).Size(hitLocal.W, hitLocal.H).
+			Cursor(cursor)
 
 	// A card dragged goes where it is let go (carddrag.go): back, up or
 	// down the strip, onto the stage or into another display's strip.
@@ -684,8 +726,6 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 
 	// The card scales and turns about its outer edge, the one by the
 	// display's edge.
-	local := ui.Rect{W: box.W, H: box.H}
-	stack := g.stack(local, right)
 	originX := (1 - sign) / 2
 	// The stage's own card fades to a ghost as its apps come on the stage,
 	// and back as they leave it; the icons, which tell the app, stay more
@@ -694,15 +734,17 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 	fade := 1 - ghost*(1-float32(a.settings.StagedOpacity))
 	gray := ghost * float32(a.settings.StagedGray)
 	iconOp *= 1 - ghost*(1-float32(a.settings.StagedOpacity))/2
+	var closeRect ui.Rect
 	el.Children(func() {
 		// The windows fade as one picture: an element's opacity is that of
 		// each shape it draws, so the stacked windows of a ghost would show
 		// through each other. A cached layer is drawn as one image, at the
-		// opacity of what holds it.
-		shell := ui.Box(c).Absolute().Left(0).Top(0).Size(box.W, box.H).Opacity(shown * fade)
+		// opacity of what holds it. PassThrough ensures only el's dynamic
+		// visible bounds (and the close button when shown) take pointer hits.
+		shell := ui.Box(c).Absolute().Left(-hitLocal.X).Top(-hitLocal.Y).Size(box.W, box.H).Opacity(shown * fade).PassThrough()
 		shell.Children(func() {
 			windows := ui.Box(c).Absolute().Left(0).Top(0).Size(box.W, box.H).
-				TransformOrigin(originX, 0.5).Scale(lift, lift).RotateY(tilt * sign).Perspective(cardPerspective)
+				TransformOrigin(originX, 0.5).Scale(lift, lift).RotateY(tilt * sign).Perspective(cardPerspective).PassThrough()
 			if ghost > 0 {
 				windows.Cache()
 			}
@@ -711,49 +753,9 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 				for i := len(stack) - 1; i >= 0; i-- {
 					s.windowStill(c, g, i, stack[i], gray)
 				}
-				// While the pointer rests on the card for at least closeHoverDelay,
-				// a button on the top right corner of its front window, half out of
-				// it, closes the card's windows. Before the delay elapses, clicks
-				// pass straight to the card so fast window switches never misclick ×.
-				wantClose := false
-				if !a.settings.ShowCloseButton {
-					st.closeShown = false
-				}
-				if a.settings.ShowCloseButton && live && !st.dragging {
-					if st.closeShown {
-						wantClose = true
-					} else {
-						if st.hoverAt.IsZero() {
-							st.hoverAt = c.Now()
-						}
-						if rem := closeHoverDelay - c.Now().Sub(st.hoverAt); rem <= 0 {
-							st.closeShown = true
-							wantClose = true
-						} else {
-							c.After(rem)
-						}
-					}
-				} else {
-					st.hoverAt = time.Time{}
-				}
-				closing := el.AnimateTo("close", b2f(wantClose), fadeQuick)
-				if closing == 0 && !wantClose {
-					st.closeShown = false
-				}
-				if wantClose || closing > 0 {
-					f := stack[0]
-					label := a.tr().CloseWindow
-					if len(g.windows) > 1 {
-						label = a.tr().CloseWindows
-					}
-					b := closeButton(c, cardCloseSize, cardCloseRest, label, func() { a.request(actClose, d, g) })
-					b.Absolute().Left(f.X+f.W-cardCloseSize/2).Top(f.Y-cardCloseSize/2).
-						Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.3)).Opacity(closing)
-				}
 			})
 		})
 		// The icons of a set's apps overlap a little, the first on top.
-		row := iconRow(stack[0], local, len(g.apps), float32(a.settings.IconScale), right)
 		ir := row[len(row)-1]
 		// The overlay spans the card, above the windows: it lets the
 		// pointer through to them, or the button that closes them would
@@ -768,19 +770,19 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 		// is not what the geometry says, and looks right. It pops in as the
 		// ghost comes. Built for every card, so that the ones after it keep
 		// their place in the tree as the stage comes and goes.
-		badge := ui.Box(c).Absolute().Left(0).Top(0).Size(box.W, box.H).
+		badge := ui.Box(c).Absolute().Left(-hitLocal.X).Top(-hitLocal.Y).Size(box.W, box.H).
 			TransformOrigin(originX, 0.5).Scale(lift, lift).Opacity(shown * ghost).PassThrough()
 		badge.Children(func() {
 			b := badgeRect(stack, local, float32(a.settings.IconScale), right, ui.Rect{X: -box.X, W: d.viewW})
 			x, y := turnedPoint(b.X+b.W/2, b.Y+b.H/2, box.W, box.H, tilt, cardPerspective, right)
 			stageBadge(c, ui.Rect{X: x - b.W/2, Y: y - b.H/2, W: b.W, H: b.H}, 0.5+0.5*ghost, badgeTurn*tilt*sign)
 		})
-		overlay := ui.Box(c).Absolute().Left(0).Top(0).Size(box.W, box.H).TransformOrigin(originX, 0.5).Scale(lift, lift).Opacity(iconOp).PassThrough()
+		overlay := ui.Box(c).Absolute().Left(-hitLocal.X).Top(-hitLocal.Y).Size(box.W, box.H).TransformOrigin(originX, 0.5).Scale(lift, lift).Opacity(iconOp).PassThrough()
 		overlay.Children(func() {
 			for i := len(row) - 1; i >= 0; i-- {
 				if icon := a.media.cachedIcon(g.apps[i].front()); icon != nil {
 					r := row[i]
-					ui.Image(c.Key(g.apps[i].app), icon).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H)
+					ui.Image(c.Key(g.apps[i].app), icon).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).PassThrough()
 					if !g.staged {
 						if flashAt, ok := a.appFlashTime(g.apps[i]); ok {
 							alertBadge(c, r, flashAt, g.apps[i].app)
@@ -790,7 +792,7 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 			}
 			// The name follows the icons toward the stage.
 			label := ui.Text(c, g.title()).FontSize(12).Bold().TextColor(white).MaxLines(1).
-				Absolute().Top(ir.Y+ir.H-24).Background(pillColor).Padding(3, 9).Radius(11)
+				Absolute().Top(ir.Y+ir.H-24).Background(pillColor).Padding(3, 9).Radius(11).PassThrough()
 			if right {
 				label.Right(box.W - ir.X + 4).MaxWidth(max(ir.X, 60))
 			} else {
@@ -803,11 +805,68 @@ func (s *strip) card(c *ui.Context, g *set, box ui.Rect) ui.Rect {
 			}
 			label.Opacity(label.AnimateTo("label", op, fadeQuick))
 		})
+		// While the pointer rests on the card for at least closeHoverDelay,
+		// a button on the top right corner of its front window, half out of
+		// it, closes the card's windows. Before the delay elapses, clicks
+		// pass straight to the card so fast window switches never misclick ×.
+		wantClose := false
+		if !a.settings.ShowCloseButton {
+			st.closeShown = false
+		}
+		if a.settings.ShowCloseButton && live && !st.dragging {
+			if st.closeShown {
+				wantClose = true
+			} else {
+				if st.hoverAt.IsZero() {
+					st.hoverAt = c.Now()
+				}
+				if rem := closeHoverDelay - c.Now().Sub(st.hoverAt); rem <= 0 {
+					st.closeShown = true
+					wantClose = true
+				} else {
+					c.After(rem)
+				}
+			}
+		} else {
+			st.hoverAt = time.Time{}
+		}
+		closing := el.AnimateTo("close", b2f(wantClose), fadeQuick)
+		if closing == 0 && !wantClose {
+			st.closeShown = false
+		}
+		if wantClose || closing > 0 {
+			f := lifted(local, stack[0], lift, right)
+			cx, cy := turnedPoint(f.X+f.W, f.Y, box.W, box.H, tilt, cardPerspective, right)
+			label := a.tr().CloseWindow
+			if len(g.windows) > 1 {
+				label = a.tr().CloseWindows
+			}
+			b := closeButton(c, cardCloseSize, cardCloseRest, label, func() { a.request(actClose, d, g) })
+			b.Absolute().Left(cx - hitLocal.X - cardCloseSize/2).Top(cy - hitLocal.Y - cardCloseSize/2).
+				Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.3)).Opacity(closing)
+			closeRect = ui.Rect{
+				X: box.X + cx - cardCloseSize/2,
+				Y: box.Y + cy - cardCloseSize/2,
+				W: cardCloseSize,
+				H: cardCloseSize,
+			}
+		}
 	})
-	if !s.shown {
-		return ui.Rect{}
-	}
-	return el.Bounds()
+		if s.shown {
+			hit = ui.Rect{
+				X: box.X + hitLocal.X + ox,
+				Y: box.Y + hitLocal.Y + oy,
+				W: hitLocal.W,
+				H: hitLocal.H,
+			}
+			if closeRect.W > 0 {
+				x0, y0 := min(hit.X, closeRect.X), min(hit.Y, closeRect.Y)
+				x1, y1 := max(hit.X+hit.W, closeRect.X+closeRect.W), max(hit.Y+hit.H, closeRect.Y+closeRect.H)
+				hit = ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+			}
+		}
+	})
+	return hit
 }
 
 // The button that closes a card's windows: grey and see-through, so that
@@ -840,7 +899,7 @@ func (s *strip) previousMark(c *ui.Context, g *set, stack []ui.Rect) {
 	r, radius := markRect(stack)
 	color := s.outline(markColor)
 	el := ui.Box(c.Key("previous")).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).
-		Radius(radius).Border(markWidth, color).BorderStyle(ui.BorderDashed)
+		Radius(radius).Border(markWidth, color).BorderStyle(ui.BorderDashed).PassThrough()
 	el.Opacity(el.AnimateTo("shown", b2f(marked), markFade))
 }
 
@@ -932,22 +991,22 @@ func (s *strip) windowStill(c *ui.Context, g *set, i int, r ui.Rect, gray float3
 	radius, sh := stillRadius(r.H), cardShade(r.H)
 	if st := s.a.media.still(w.HWND); st != nil {
 		sh.cast(ui.Image(c.Key(w.HWND), st.card).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).
-			Fit(ui.FillBox).Radius(radius))
+			Fit(ui.FillBox).Radius(radius).PassThrough())
 		if gray > 0.005 {
 			ui.Image(c.Key(grayOver{w.HWND}), st.card).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).
-				Fit(ui.FillBox).Radius(radius).Grayscale().Opacity(gray)
+				Fit(ui.FillBox).Radius(radius).Grayscale().Opacity(gray).PassThrough()
 		}
 		return
 	}
-	pane := sh.cast(frosted(ui.Column(c.Key(w.HWND)).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).Radius(radius))).
+	pane := sh.cast(frosted(ui.Column(c.Key(w.HWND)).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).Radius(radius).PassThrough())).
 		Center().Gap(4).Padding(6)
 	pane.Children(func() {
 		if icon := s.a.media.cachedIcon(w); icon != nil && i < len(g.apps) {
 			sz := min(r.H*0.38, 48)
-			ui.Image(c, icon).Size(sz, sz).Opacity(0.85)
+			ui.Image(c, icon).Size(sz, sz).Opacity(0.85).PassThrough()
 		}
 		if i < len(g.apps) && r.H > 60 {
-			ui.Text(c, w.Title).FontSize(10).TextColor(ui.RGBA(255, 255, 255, 0.8)).MaxLines(1).TextAlign(ui.Center)
+			ui.Text(c, w.Title).FontSize(10).TextColor(ui.RGBA(255, 255, 255, 0.8)).MaxLines(1).TextAlign(ui.Center).PassThrough()
 		}
 	})
 }

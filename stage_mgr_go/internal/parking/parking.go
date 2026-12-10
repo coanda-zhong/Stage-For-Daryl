@@ -475,12 +475,93 @@ func (s *Service) RestoreAll() {
 	s.save()
 }
 
+// ReparkVisible moves any parked window (and its parked dialogs) whose parking
+// spot now overlaps a visible display—such as when a remote session restores a
+// higher native resolution or a monitor is added—back outside the new virtual
+// desktop while preserving every window's recorded Home rectangle.
+func (s *Service) ReparkVisible() int {
+	if s.closed || len(s.parked) == 0 {
+		return 0
+	}
+	desk := winapi.VirtualScreen()
+	moved := 0
+	changed := false
+	// Move root parked windows first, carrying their parked dialogs along.
+	for h, p := range s.parked {
+		if p.Owner != 0 || s.lifted[h] {
+			continue
+		}
+		if !winapi.IsWindow(h) {
+			delete(s.parked, h)
+			changed = true
+			continue
+		}
+		if winapi.IsIconic(h) {
+			continue
+		}
+		r := winapi.WindowRect(h)
+		if !desk.Intersects(r) || !winapi.OnAnyMonitor(r) {
+			continue
+		}
+		spot := spotFor(p.Home)
+		if !move(h, spot) {
+			continue
+		}
+		dx, dy := spot.X-p.Spot.X, spot.Y-p.Spot.Y
+		now := time.Now()
+		s.logf("repark %x %q from visible %v to %v", h, winapi.Title(h), r, spot)
+		p.Spot = spot
+		p.At = now
+		s.parked[h] = p
+		moved++
+		changed = true
+		for w, q := range s.group(h) {
+			if w == h || s.lifted[w] || !winapi.IsWindow(w) || winapi.IsIconic(w) {
+				continue
+			}
+			ds := winapi.Point{X: q.Spot.X + dx, Y: q.Spot.Y + dy}
+			dr := winapi.WindowRect(w)
+			if dr.Empty() || winapi.OnAnyMonitor(winapi.Rect{Left: ds.X, Top: ds.Y, Right: ds.X + dr.W(), Bottom: ds.Y + dr.H()}) {
+				ds = spotFor(q.Home)
+			}
+			if move(w, ds) {
+				q.Spot = ds
+				q.At = now
+				s.parked[w] = q
+			}
+		}
+	}
+	// Catch any remaining orphan parked dialog whose spot fell onto a display.
+	for h, p := range s.parked {
+		if p.Owner == 0 || s.lifted[h] || !winapi.IsWindow(h) || winapi.IsIconic(h) {
+			continue
+		}
+		r := winapi.WindowRect(h)
+		if !desk.Intersects(r) || !winapi.OnAnyMonitor(r) {
+			continue
+		}
+		spot := spotFor(p.Home)
+		if move(h, spot) {
+			p.Spot = spot
+			p.At = time.Now()
+			s.parked[h] = p
+			moved++
+			changed = true
+		}
+	}
+	if changed {
+		s.save()
+	}
+	return moved
+}
+
 // CollectEscaped forgets windows that closed and returns the parked
 // windows something else moved back onto the desktop, as Windows does when
 // it re-maximizes windows after the work area changes.
 func (s *Service) CollectEscaped() []winapi.HWND {
 	var escaped []winapi.HWND
 	changed := false
+	desk := winapi.VirtualScreen()
 	for h, p := range s.parked {
 		if !winapi.IsWindow(h) {
 			delete(s.parked, h)
@@ -492,7 +573,23 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 			continue
 		}
 		r := winapi.WindowRect(h)
-		if (r.Left == p.Spot.X && r.Top == p.Spot.Y) || winapi.IsIconic(h) {
+		if winapi.IsIconic(h) {
+			continue
+		}
+		if r.Left == p.Spot.X && r.Top == p.Spot.Y {
+			if !desk.Intersects(r) || !winapi.OnAnyMonitor(r) {
+				continue
+			}
+			// Display resolution or layout expanded so the old parking spot
+			// now peeks onto a visible monitor; silently re-park outside it.
+			spot := spotFor(p.Home)
+			if move(h, spot) {
+				s.logf("repark %x %q from exposed spot %v to %v", h, winapi.Title(h), p.Spot, spot)
+				p.Spot = spot
+				p.At = time.Now()
+				s.parked[h] = p
+				changed = true
+			}
 			continue
 		}
 		if winapi.MostlyOffscreen(r) {

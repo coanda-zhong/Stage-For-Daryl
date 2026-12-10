@@ -79,6 +79,10 @@ type stripLayout struct {
 // stage's windows (layoutLineup), 0 with none, and at is where the middle of
 // the cards goes, as a share of the way down (settings.CardsAt).
 func layoutStrip(n int, width, height, scroll, gap float32, p panel, head, at float32, right bool) stripLayout {
+	return layoutStripPad(n, width, height, scroll, gap, p, head, at, stripPadLeft, right)
+}
+
+func layoutStripPad(n int, width, height, scroll, gap float32, p panel, head, at, padLeft float32, right bool) stripLayout {
 	pw := max(width-stripPadLeft-stripPadRight, 40)
 	ph := min(pw*0.66, 172)
 	extent := ph + gap
@@ -110,7 +114,7 @@ func layoutStrip(n int, width, height, scroll, gap float32, p panel, head, at fl
 		y0 = top - scroll
 	}
 	for i := 0; i < n; i++ {
-		card := ui.Rect{X: stripPadLeft, Y: y0 + float32(i)*extent*s, W: pw * s, H: ph * s}
+		card := ui.Rect{X: padLeft, Y: y0 + float32(i)*extent*s, W: pw * s, H: ph * s}
 		if right {
 			card = mirror(card, ui.Rect{W: width})
 		}
@@ -572,10 +576,14 @@ type lineupLayout struct {
 // past the least they shrink to, the rest are counted on a line of their
 // own rather than scrolled to, which would hide them as well.
 func layoutLineup(n int, width, height float32, right bool) lineupLayout {
+	return layoutLineupIn(n, width, height, stripPadLeft, width-stripPadLeft-stripPadRight, right)
+}
+
+func layoutLineupIn(n int, width, height, padLeft, maxW float32, right bool) lineupLayout {
 	if n < 2 {
 		return lineupLayout{}
 	}
-	cw := max(width-stripPadLeft-stripPadRight, 40)
+	cw := max(min(width-stripPadLeft-stripPadRight, maxW), 40)
 	room := height * lineupShare
 	tile := func(th float32) float32 { return lineupCaption + th + lineupInset }
 	th := min(cw*0.45, lineupThumbMax)
@@ -586,21 +594,24 @@ func layoutLineup(n int, width, height float32, right bool) lineupLayout {
 			shown = min(max(int((room-lineupMore)/(tile(th)+lineupGap)), 1), n-1)
 		}
 	}
-	x := float32(stripPadLeft)
+	x := padLeft
 	var l lineupLayout
 	y := float32(lineupTop)
 	// DWM draws the pictures over the strip, so a picture keeps clear of
-	// the icon's corner: its area leaves the icon's column on both sides,
-	// which keeps it centered. Wide windows, fitted to the height, rarely
-	// reach that far anyway.
-	side := float32(lineupInset)
-	if cw-2*(lineupInset+lineupIcon+2) >= lineupThumbMin {
-		side = lineupInset + lineupIcon + 2
+	// the icon's corner: its area leaves the icon's column on both sides
+	// when wide, and only on the icon's side in compact narrow strips so
+	// the live thumbnail stays readable.
+	leftSide, rightSide := float32(lineupInset), float32(lineupInset)
+	iconCol := float32(lineupInset + lineupIcon + 2)
+	if cw-2*iconCol >= lineupThumbMin && cw >= 130 {
+		leftSide, rightSide = iconCol, iconCol
+	} else if cw-iconCol-lineupInset >= lineupThumbMin {
+		leftSide = iconCol
 	}
 	for i := 0; i < shown; i++ {
 		t := ui.Rect{X: x, Y: y, W: cw, H: tile(th)}
 		l.tiles = append(l.tiles, t)
-		l.thumbs = append(l.thumbs, ui.Rect{X: t.X + side, Y: t.Y + lineupCaption, W: t.W - 2*side, H: th})
+		l.thumbs = append(l.thumbs, ui.Rect{X: t.X + leftSide, Y: t.Y + lineupCaption, W: t.W - leftSide - rightSide, H: th})
 		y += t.H + lineupGap
 	}
 	if shown < n {
@@ -648,4 +659,54 @@ func turnedPoint(x, y, w, h, deg, dist float32, right bool) (float32, float32) {
 		x = w - x
 	}
 	return x, h/2 + (y-h/2)*k
+}
+
+// cardHitRect returns the visible bounding rectangle of a card (its stacked
+// windows projected at deg/lift, plus its app icons) in the card's local
+// coordinates (0..box.W, 0..box.H). When reserveW > 0 (resting in compact or
+// balanced fixed mode), the desktop-facing edge is clamped to the strip's
+// reserved work area so adjacent desktop icons are never woken prematurely.
+func cardHitRect(stack, icons []ui.Rect, box ui.Rect, deg, lift float32, right bool, reserveW, viewW float32) ui.Rect {
+	local := ui.Rect{W: box.W, H: box.H}
+	x0, y0 := float32(math.MaxFloat32), float32(math.MaxFloat32)
+	x1, y1 := float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+	include := func(x, y float32) {
+		x0, y0 = min(x0, x), min(y0, y)
+		x1, y1 = max(x1, x), max(y1, y)
+	}
+	for _, r := range stack {
+		lr := lifted(local, r, lift, right)
+		for _, pt := range [4][2]float32{
+			{lr.X, lr.Y},
+			{lr.X + lr.W, lr.Y},
+			{lr.X, lr.Y + lr.H},
+			{lr.X + lr.W, lr.Y + lr.H},
+		} {
+			px, py := turnedPoint(pt[0], pt[1], box.W, box.H, deg, cardPerspective, right)
+			include(px, py)
+		}
+	}
+	for _, ir := range icons {
+		lr := lifted(local, ir, lift, right)
+		include(lr.X, lr.Y)
+		include(lr.X+lr.W, lr.Y+lr.H)
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return local
+	}
+	r := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+	if reserveW > 0 {
+		if !right {
+			if maxRight := reserveW - box.X; r.X+r.W > maxRight {
+				r.W = max(maxRight-r.X, 1)
+			}
+		} else {
+			if minLeft := (viewW - reserveW) - box.X; r.X < minLeft {
+				end := r.X + r.W
+				r.X = min(minLeft, end-1)
+				r.W = max(end-r.X, 1)
+			}
+		}
+	}
+	return r
 }

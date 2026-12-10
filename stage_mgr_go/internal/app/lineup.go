@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/catalog"
+	"github.com/e1roy/stage_manager_for_windows/internal/settings"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 	"github.com/egoist/mygo/ui"
 )
@@ -114,10 +115,23 @@ func (s *strip) stageWindows() []catalog.Window {
 	return out
 }
 
+// layoutLineup sizes the stage window list to match the strip's reserved
+// width and left margin so tiles align with the cards below and never spill
+// over desktop icons in compact/balanced fixed modes.
+func (s *strip) layoutLineup(n int, width, height float32) lineupLayout {
+	pad := stripPadLeftFor(s.a.settings.StripMargin)
+	maxW := width - stripPadLeft - stripPadRight
+	if s.a.settings.Mode == settings.Fixed && s.a.settings.StripMargin != settings.MarginWide {
+		rw := min(max(width*float32(s.a.settings.StripMargin.ReserveShare()), 80), width)
+		maxW = min(maxW, rw-pad-8)
+	}
+	return layoutLineupIn(n, width, height, pad, maxW, s.right())
+}
+
 // lineupFor lays out the list of a display's stage in a strip of the given
 // size, as stageWindows lists it.
 func (s *strip) lineupFor(width, height float32) lineupLayout {
-	return layoutLineup(len(s.stageWindows()), width, height, s.right())
+	return s.layoutLineup(len(s.stageWindows()), width, height)
 }
 
 // activeOf is the window of the list to ring: the one the user is in, or,

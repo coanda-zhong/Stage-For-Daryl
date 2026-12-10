@@ -639,6 +639,7 @@ func (a *App) displaysChanged() {
 		o.abort()
 	}
 	a.syncDisplays()
+	a.park.ReparkVisible()
 	a.refresh()
 }
 
