@@ -256,7 +256,7 @@ func (s *strip) view(c *ui.Context) {
 	s.previous = s.previousStage()
 	root.Children(func() {
 		if n == 0 && a.ready {
-			emptyHint(c, a.tr(), w, h)
+			s.emptyHint(c, a.tr(), w, h)
 		}
 		for _, i := range order {
 			if b := s.card(c, d.sets[i], shown.cards[slots[i]]); b.W > 0 {
@@ -283,13 +283,8 @@ func (s *strip) view(c *ui.Context) {
 // one button the two make.
 func (s *strip) footer(c *ui.Context, w, h float32) ui.Rect {
 	a, d := s.a, s.d
-	p := a.panel()
 	joined := s.joined
-	band := footerBand(w, h, p, s.right())
-	r := footerButton(w, h, p, s.right())
-	if joined {
-		band, r = jointBand(w, h, p), jointButton(w, h, p)
-	}
+	band, r := s.footerRects(w, h)
 	el := ui.Box(c.Key("overview")).Absolute().Left(band.X).Top(band.Y).Size(band.W, band.H).Cursor(ui.CursorPointer)
 	hovered, pressed := el.Hovered(), el.Pressed()
 	s.footState(hovered, pressed)
@@ -408,6 +403,40 @@ func b2f(v bool) float32 {
 	return 0
 }
 
+// footerRects returns the hit band and visible button rect of the overview
+// panel, constrained within the reserved AppBar width in compact/balanced
+// fixed modes so hovering near a maximized window's bottom-left corner never
+// lets the panel overlap or steal clicks from that window.
+func (s *strip) footerRects(w, h float32) (band, r ui.Rect) {
+	p := s.a.panel()
+	right := s.right()
+	if s.a.settings.Mode == settings.Fixed && s.a.settings.StripMargin != settings.MarginWide {
+		pad := stripPadLeftFor(s.a.settings.StripMargin)
+		rw := min(max(w*float32(s.a.settings.StripMargin.ReserveShare()), 80), w)
+		cw := max(min(w-stripPadLeft-stripPadRight, rw-pad-8), 40)
+		bw := cw * p.share
+		r = ui.Rect{X: pad + (cw-bw)/2, Y: h - footerInset - p.h, W: bw, H: p.h}
+		if right {
+			r = mirror(r, ui.Rect{W: w})
+		}
+		if s.joined {
+			r = ui.Rect{X: 0, Y: h - p.h, W: min(r.X+r.W, rw-4), H: p.h}
+			band = ui.Rect{X: 0, Y: r.Y - footerInset, W: min(r.W+footerInset, rw), H: r.H + footerInset}
+			return band, r
+		}
+		x0, x1 := max(r.X-footerInset, 0), min(r.X+r.W+footerInset, rw)
+		if right {
+			x0, x1 = max(r.X-footerInset, w-rw), min(r.X+r.W+footerInset, w)
+		}
+		band = ui.Rect{X: x0, Y: r.Y - footerInset, W: max(x1-x0, r.W), H: h - r.Y + footerInset}
+		return band, r
+	}
+	if s.joined {
+		return jointBand(w, h, p), jointButton(w, h, p)
+	}
+	return footerBand(w, h, p, right), footerButton(w, h, p, right)
+}
+
 // panel is the size of the overview's panel the settings give.
 func (a *App) panel() panel {
 	return panel{share: float32(a.settings.PanelWidth), h: float32(a.settings.PanelHeight)}
@@ -481,10 +510,19 @@ func overviewGlyph(c *ui.Context, size float32, color ui.Color) {
 	})
 }
 
-func emptyHint(c *ui.Context, tr *i18n.Strings, w, h float32) {
-	ui.Column(c).Absolute().Left(0).Top(h/2-30).Size(w, 60).Center().Gap(4).Children(func() {
-		ui.Text(c, tr.EmptyStrip).FontSize(13).TextColor(ui.RGBA(255, 255, 255, 0.78)).Bold()
-		ui.Text(c, tr.EmptyStripHint).FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.55))
+func (s *strip) emptyHint(c *ui.Context, tr *i18n.Strings, w, h float32) {
+	boxW := w
+	if s.a.settings.Mode == settings.Fixed && s.a.settings.StripMargin != settings.MarginWide {
+		boxW = min(max(w*float32(s.a.settings.StripMargin.ReserveShare()), 80), w)
+	}
+	boxX := float32(0)
+	if s.right() {
+		boxX = w - boxW
+	}
+	textW := max(boxW-16, 40)
+	ui.Column(c).Absolute().Left(boxX).Top(h/2-40).Size(boxW, 80).Padding(0, 8).Center().Gap(4).PassThrough().Children(func() {
+		ui.Text(c, tr.EmptyStrip).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.78)).Bold().MaxWidth(textW).TextAlign(ui.Center).PassThrough()
+		ui.Text(c, tr.EmptyStripHint).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.55)).MaxWidth(textW).TextAlign(ui.Center).PassThrough()
 	})
 }
 

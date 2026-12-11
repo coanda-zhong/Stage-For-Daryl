@@ -129,7 +129,8 @@ func (s *strip) jointWidth() float32 {
 	if w <= 0 {
 		w = float32(s.a.settings.Width)
 	}
-	return jointButton(w, 0, s.a.panel()).W
+	_, r := s.footerRects(w, 0)
+	return r.W
 }
 
 // joint is the corner button joined to the strip's panel, while it shows.

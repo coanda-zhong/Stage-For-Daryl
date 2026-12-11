@@ -64,9 +64,10 @@ var (
 	procGetIconInfo              = user32.NewProc("GetIconInfo")
 	procDestroyIcon              = user32.NewProc("DestroyIcon")
 	procPrivateExtractIconsW     = user32.NewProc("PrivateExtractIconsW")
-	procGetWindowInfo            = user32.NewProc("GetWindowInfo")
-	procGetWindowRgn             = user32.NewProc("GetWindowRgn")
-	procSetWindowRgn             = user32.NewProc("SetWindowRgn")
+	procGetWindowInfo              = user32.NewProc("GetWindowInfo")
+	procGetWindowRgn               = user32.NewProc("GetWindowRgn")
+	procSetWindowRgn               = user32.NewProc("SetWindowRgn")
+	procGetLayeredWindowAttributes = user32.NewProc("GetLayeredWindowAttributes")
 
 	procCreateRectRgn      = gdi32.NewProc("CreateRectRgn")
 	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")

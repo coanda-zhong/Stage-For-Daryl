@@ -18,6 +18,7 @@ const (
 	EventSystemMinimizeEnd    = 0x0017
 	EventObjectCreate         = 0x8000
 	EventObjectDestroy        = 0x8001
+	EventObjectShow           = 0x8002
 	EventObjectHide           = 0x8003
 	EventObjectLocationChange = 0x800B
 	EventObjectNameChange     = 0x800C

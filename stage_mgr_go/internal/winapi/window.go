@@ -438,10 +438,96 @@ func SetExStyleBits(h HWND, add, remove uint32) {
 	procSetWindowLongPtrW.Call(uintptr(h), uintptr(int32ToUintptr(gwlExStyle)), uintptr(ex))
 }
 
-// HideWindowRgn applies an empty 0x0 window region so a stubborn window that
-// refuses to leave the desktop (e.g. clamping WM_WINDOWPOSCHANGING back onto
-// the monitor edge) becomes completely invisible and click-through while
-// staying un-minimized and alive. On success Windows takes ownership of rgn.
+// LayeredState saves a window's pre-hide layered attributes so RestoreLayered
+// returns its extended style and opacity bit-for-bit identically.
+type LayeredState struct {
+	HadLayered     bool
+	HadTransparent bool
+	Alpha          byte
+	Flags          uint32
+	ColorKey       uint32
+}
+
+// HideLayered makes a stubborn self-clamping window completely invisible and
+// click-through at the DWM compositor level (hiding GDI, DirectComposition,
+// Win11 rounded borders, and drop shadow) without minimizing it. Returns false
+// for windows using UpdateLayeredWindow so their per-pixel alpha is untouched.
+func HideLayered(h HWND) (LayeredState, bool) {
+	const lwaAlpha = 0x2
+	ex := ExStyle(h)
+	st := LayeredState{
+		HadLayered:     ex&WsExLayered != 0,
+		HadTransparent: ex&WsExTransparent != 0,
+		Alpha:          255,
+		Flags:          lwaAlpha,
+	}
+	if st.HadLayered {
+		r, _, _ := procGetLayeredWindowAttributes.Call(
+			uintptr(h),
+			uintptr(unsafe.Pointer(&st.ColorKey)),
+			uintptr(unsafe.Pointer(&st.Alpha)),
+			uintptr(unsafe.Pointer(&st.Flags)),
+		)
+		if r == 0 {
+			// Window uses UpdateLayeredWindow; do not call SetLayeredWindowAttributes.
+			return LayeredState{}, false
+		}
+	}
+	SetExStyleBits(h, WsExLayered|WsExTransparent, 0)
+	if r, _, _ := procSetLayeredWindowAttributes.Call(uintptr(h), 0, 0, lwaAlpha); r == 0 {
+		RestoreLayered(h, st)
+		return LayeredState{}, false
+	}
+	return st, true
+}
+
+// RestoreLayered reverses HideLayered, restoring original opacity and ex-style.
+func RestoreLayered(h HWND, st LayeredState) {
+	const lwaAlpha = 0x2
+	if st.HadLayered {
+		flags := st.Flags
+		alpha := st.Alpha
+		if flags == 0 {
+			flags, alpha = lwaAlpha, 255
+		}
+		procSetLayeredWindowAttributes.Call(uintptr(h), uintptr(st.ColorKey), uintptr(alpha), uintptr(flags))
+		if !st.HadTransparent {
+			SetExStyleBits(h, 0, WsExTransparent)
+		}
+		return
+	}
+	procSetLayeredWindowAttributes.Call(uintptr(h), 0, 255, lwaAlpha)
+	var remove uint32 = WsExLayered
+	if !st.HadTransparent {
+		remove |= WsExTransparent
+	}
+	SetExStyleBits(h, 0, remove)
+}
+
+// RecoverLayered detects a window left at alpha=0 + WS_EX_TRANSPARENT after an
+// unexpected termination and restores it to full visibility.
+func RecoverLayered(h HWND) {
+	const lwaAlpha = 0x2
+	ex := ExStyle(h)
+	if ex&(WsExLayered|WsExTransparent) != WsExLayered|WsExTransparent {
+		return
+	}
+	var crKey, flags uint32
+	var alpha byte
+	r, _, _ := procGetLayeredWindowAttributes.Call(
+		uintptr(h),
+		uintptr(unsafe.Pointer(&crKey)),
+		uintptr(unsafe.Pointer(&alpha)),
+		uintptr(unsafe.Pointer(&flags)),
+	)
+	if r != 0 && flags&lwaAlpha != 0 && alpha == 0 {
+		procSetLayeredWindowAttributes.Call(uintptr(h), 0, 255, lwaAlpha)
+		SetExStyleBits(h, 0, WsExLayered|WsExTransparent)
+	}
+}
+
+// HideWindowRgn applies an empty 0x0 window region as a fallback if HideLayered
+// cannot be used on a window using UpdateLayeredWindow.
 func HideWindowRgn(h HWND) bool {
 	rgn, _, _ := procCreateRectRgn.Call(0, 0, 0, 0)
 	if rgn == 0 {

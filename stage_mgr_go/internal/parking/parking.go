@@ -57,20 +57,23 @@ const (
 )
 
 type parked struct {
-	Home    winapi.Rect  // the window rectangle it had on the desktop
-	Spot    winapi.Point // where it waits
-	Owner   winapi.HWND  // the window it went with, for a dialog
-	At      time.Time
-	Clamped bool // app refused to leave the desktop and clamped its own edge
-	Clipped bool // empty 0x0 HRGN applied to hide the clamped edge cleanly
+	Home       winapi.Rect  // the window rectangle it had on the desktop
+	Spot       winapi.Point // where it waits
+	Owner      winapi.HWND  // the window it went with, for a dialog
+	At         time.Time
+	Clamped    bool // app refused to leave the desktop and clamped its own edge
+	Hidden     bool // hidden at DWM level (alpha=0 layered or 0x0 region fallback)
+	Layered    bool // hidden via HideLayered (vs HideWindowRgn fallback)
+	LayerState winapi.LayeredState
 }
 
 // Service parks and unparks windows. Use it from one goroutine.
 type Service struct {
-	parked  map[winapi.HWND]parked
-	journal string
-	lifted  map[winapi.HWND]bool // parked windows home for a moment, see Lift
-	homing  map[winapi.HWND]homing
+	parked   map[winapi.HWND]parked
+	journal  string
+	lifted   map[winapi.HWND]bool // parked windows home for a moment, see Lift
+	homing   map[winapi.HWND]homing
+	stubborn map[winapi.HWND]bool // windows known to clamp WM_WINDOWPOSCHANGING onto screen edge
 	// closed is set once Stage Manager is quitting (Close): nothing may be
 	// parked after the windows went home, or it would stay off the desktop.
 	closed bool
@@ -93,7 +96,13 @@ type homing struct {
 
 // New keeps the journal in dir.
 func New(dir string) *Service {
-	return &Service{parked: map[winapi.HWND]parked{}, lifted: map[winapi.HWND]bool{}, homing: map[winapi.HWND]homing{}, journal: filepath.Join(dir, journalName)}
+	return &Service{
+		parked:   map[winapi.HWND]parked{},
+		lifted:   map[winapi.HWND]bool{},
+		homing:   map[winapi.HWND]homing{},
+		stubborn: map[winapi.HWND]bool{},
+		journal:  filepath.Join(dir, journalName),
+	}
 }
 
 // Close makes the Service refuse to park or rehome any window from now on.
@@ -105,14 +114,65 @@ func (s *Service) Close() { s.closed = true }
 // IsParked reports whether a window is parked.
 func (s *Service) IsParked(h winapi.HWND) bool { _, ok := s.parked[h]; return ok }
 
-// IsClipped reports whether a parked window currently uses an empty 0x0 region
-// fallback because its app refused to move completely off-screen.
-func (s *Service) IsClipped(h winapi.HWND) bool { return s.parked[h].Clipped }
+// IsClipped reports whether a parked window is currently hidden at the DWM
+// layer (alpha=0 or 0x0 region) because its app refused to leave the screen.
+func (s *Service) IsClipped(h winapi.HWND) bool { return s.parked[h].Hidden }
 
-// Home returns where a parked window goes back to.
+func (s *Service) hideStubborn(h winapi.HWND, p *parked) bool {
+	if p.Hidden {
+		return true
+	}
+	if st, ok := winapi.HideLayered(h); ok {
+		p.Hidden, p.Layered, p.LayerState = true, true, st
+		return true
+	}
+	if winapi.HideWindowRgn(h) {
+		p.Hidden, p.Layered = true, false
+		return true
+	}
+	return false
+}
+
+func (s *Service) unhideStubborn(h winapi.HWND, p *parked) {
+	if !p.Hidden {
+		return
+	}
+	if p.Layered {
+		winapi.RestoreLayered(h, p.LayerState)
+	} else {
+		winapi.ResetWindowRgn(h)
+	}
+	p.Hidden, p.Layered = false, false
+}
+
+// Home returns where a parked window goes back to, recentered near its
+// monitor's center (and staggered clear of sibling windows) if the stored
+// position now overflows the screen.
 func (s *Service) Home(h winapi.HWND) (winapi.Rect, bool) {
 	p, ok := s.parked[h]
-	return p.Home, ok
+	if !ok {
+		return winapi.Rect{}, false
+	}
+	return s.resolveHome(h, p.Home, nil), true
+}
+
+// FitCentered reports whether window h (currently at r) overflows its display
+// and, if so, returns a position near the display's center with a slight
+// per-window stagger, clamped cleanly inside the work area. Maximized windows
+// and windows straddling two valid monitors are left untouched.
+func FitCentered(h winapi.HWND, r winapi.Rect) (winapi.Rect, bool) {
+	return FitCenteredAvoiding(h, r, nil)
+}
+
+// FitCenteredAvoiding is FitCentered while steering clear of sibling window
+// top-left corners in peers so recovered windows remain visibly staggered and
+// easy to click.
+func FitCenteredAvoiding(h winapi.HWND, r winapi.Rect, peers []winapi.Point) (winapi.Rect, bool) {
+	if r.Empty() || winapi.IsZoomed(h) {
+		return r, false
+	}
+	next := onDesktopInAvoiding(r, winapi.Monitors(), uintptr(h), peers)
+	return next, next != r
 }
 
 // Park moves a window, and the dialogs it owns, off the desktop.
@@ -145,6 +205,16 @@ func (s *Service) Park(h winapi.HWND) bool {
 			s.parkOne(o, h, along)
 		}
 	}
+	// If this window previously clamped itself back onto the screen edge
+	// (e.g. QQ Music), hide it and its parked owned windows immediately at
+	// alpha=0 so there is zero visible flash on the right edge.
+	if s.stubborn[h] {
+		for w, q := range s.group(h) {
+			if s.hideStubborn(w, &q) {
+				s.parked[w] = q
+			}
+		}
+	}
 	s.save()
 	return true
 }
@@ -159,9 +229,11 @@ func (s *Service) Unpark(hs ...winapi.HWND) { s.UnparkUnder(0, hs...) }
 // two would race: the raise asked for first may land after the other.
 func (s *Service) UnparkUnder(front winapi.HWND, hs ...winapi.HWND) {
 	var home []winapi.HWND
+	var placed []winapi.Point
 	for _, h := range hs {
-		if s.unpark(h) {
+		if pt, ok := s.unparkAvoiding(h, placed); ok {
 			home = append(home, h)
+			placed = append(placed, pt)
 		}
 	}
 	if len(home) == 0 {
@@ -175,14 +247,19 @@ func (s *Service) UnparkUnder(front winapi.HWND, hs ...winapi.HWND) {
 }
 
 func (s *Service) unpark(h winapi.HWND) bool {
+	_, ok := s.unparkAvoiding(h, nil)
+	return ok
+}
+
+func (s *Service) unparkAvoiding(h winapi.HWND, extraPeers []winapi.Point) (winapi.Point, bool) {
 	root, ok := s.parked[h]
 	if !ok {
-		return false
+		return winapi.Point{}, false
 	}
-	homes := s.homes(h)
+	homes := s.homesAvoiding(h, extraPeers)
 	for w, p := range homes {
-		if orig := s.parked[w]; orig.Clipped {
-			winapi.ResetWindowRgn(w)
+		if orig, ok := s.parked[w]; ok && orig.Hidden {
+			s.unhideStubborn(w, &orig)
 		}
 		delete(s.parked, w)
 		s.sendHome(w, p)
@@ -196,7 +273,7 @@ func (s *Service) unpark(h winapi.HWND) bool {
 			s.sendHome(o, reachable(r.Offset(dx, dy)))
 		}
 	}
-	return true
+	return home, true
 }
 
 // group yields a parked window and the parked dialogs that went with it.
@@ -215,11 +292,15 @@ func (s *Service) group(h winapi.HWND) iter.Seq2[winapi.HWND, parked] {
 // its dialogs as far from it as they were, each kept reachable. Every way
 // home (Unpark, Lift, RestoreAll) goes by it.
 func (s *Service) homes(h winapi.HWND) map[winapi.HWND]winapi.Point {
+	return s.homesAvoiding(h, nil)
+}
+
+func (s *Service) homesAvoiding(h winapi.HWND, extraPeers []winapi.Point) map[winapi.HWND]winapi.Point {
 	root, ok := s.parked[h]
 	if !ok {
 		return nil
 	}
-	home := onDesktop(root.Home)
+	home := s.resolveHome(h, root.Home, extraPeers)
 	dx, dy := home.Left-root.Home.Left, home.Top-root.Home.Top
 	out := map[winapi.HWND]winapi.Point{}
 	for w, p := range s.group(h) {
@@ -230,6 +311,65 @@ func (s *Service) homes(h winapi.HWND) map[winapi.HWND]winapi.Point {
 		}
 	}
 	return out
+}
+
+// resolveHome returns home unchanged unless h overflows its display; when it
+// does, it gathers sibling window positions (visible same-process windows plus
+// other parked windows resolved in deterministic HWND order) so recovered
+// multi-window apps stagger cleanly with wide clickable areas.
+func (s *Service) resolveHome(h winapi.HWND, home winapi.Rect, extraPeers []winapi.Point) winapi.Rect {
+	if h != 0 && winapi.IsZoomed(h) {
+		return home
+	}
+	mons := winapi.Monitors()
+	if len(mons) == 0 || home.Empty() {
+		return home
+	}
+	mon, ok := targetMonitor(home, mons)
+	if ok && !overflowsMonitors(home, mon, mons) {
+		return home
+	}
+	peers := append([]winapi.Point(nil), extraPeers...)
+	// Collect same-process visible on-stage sibling windows first.
+	if pid, _ := winapi.ProcessID(h); pid != 0 {
+		winapi.EnumWindows(func(o winapi.HWND) bool {
+			if o == h || !winapi.IsWindowVisible(o) || winapi.IsIconic(o) || winapi.IsZoomed(o) {
+				return true
+			}
+			if s.IsParked(o) {
+				return true
+			}
+			if opid, _ := winapi.ProcessID(o); opid != pid {
+				return true
+			}
+			r := winapi.WindowRect(o)
+			if r.W() >= 120 && r.H() >= 80 && winapi.OnAnyMonitor(r) {
+				peers = append(peers, winapi.Point{X: r.Left, Y: r.Top})
+			}
+			return true
+		})
+	}
+	// Collect other parked root windows on the same display in deterministic
+	// HWND order so paired overflowing windows (e.g. two Chrome windows) agree
+	// between Home() (flight target) and Unpark() (landing target).
+	var otherRoots []winapi.HWND
+	for w, q := range s.parked {
+		if w != h && q.Owner == 0 {
+			otherRoots = append(otherRoots, w)
+		}
+	}
+	slices.Sort(otherRoots)
+	for _, w := range otherRoots {
+		q := s.parked[w]
+		qm, qok := targetMonitor(q.Home, mons)
+		if qok && !overflowsMonitors(q.Home, qm, mons) {
+			peers = append(peers, winapi.Point{X: q.Home.Left, Y: q.Home.Top})
+		} else if w < h {
+			resolved := onDesktopInAvoiding(q.Home, mons, uintptr(w), peers)
+			peers = append(peers, winapi.Point{X: resolved.Left, Y: resolved.Top})
+		}
+	}
+	return onDesktopInAvoiding(home, mons, uintptr(h), peers)
 }
 
 // reachable is where a window that comes along with another goes: where
@@ -405,7 +545,7 @@ func (s *Service) Rehome(h winapi.HWND, home winapi.Rect) {
 	if !ok || s.closed {
 		return
 	}
-	home = onDesktop(home)
+	home = onDesktopFor(h, home)
 	dx, dy := home.Left-p.Home.Left, home.Top-p.Home.Top
 	var sx, sy int32
 	if winapi.MonitorFromRect(home) != winapi.MonitorFromRect(p.Home) {
@@ -439,8 +579,8 @@ func (s *Service) Lift(h winapi.HWND) {
 			continue
 		}
 		p := s.parked[w]
-		if p.Clipped {
-			winapi.ResetWindowRgn(w)
+		if p.Hidden {
+			s.unhideStubborn(w, &p)
 		}
 		land(w, to)
 		p.At = time.Now()
@@ -454,8 +594,8 @@ func (s *Service) Lower() {
 	for w := range s.lifted {
 		if p, ok := s.parked[w]; ok {
 			move(w, p.Spot)
-			if p.Clipped {
-				winapi.HideWindowRgn(w)
+			if p.Clamped || s.stubborn[w] {
+				s.hideStubborn(w, &p)
 			}
 			p.At = time.Now()
 			s.parked[w] = p
@@ -475,14 +615,14 @@ func (s *Service) RestoreAll() {
 	// A dialog whose owner is no longer parked goes home on its own.
 	for h, p := range s.parked {
 		if _, ok := to[h]; !ok {
-			home := onDesktop(p.Home)
+			home := onDesktopFor(h, p.Home)
 			to[h] = winapi.Point{X: home.Left, Y: home.Top}
 		}
 	}
 	for h, p := range to {
 		if winapi.IsWindow(h) {
-			if s.parked[h].Clipped {
-				winapi.ResetWindowRgn(h)
+			if orig, ok := s.parked[h]; ok && orig.Hidden {
+				s.unhideStubborn(h, &orig)
 			}
 			s.sendHome(h, p)
 			winapi.Redraw(h)
@@ -584,21 +724,59 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 	for h, p := range s.parked {
 		if !winapi.IsWindow(h) {
 			delete(s.parked, h)
+			delete(s.stubborn, h)
 			changed = true
 			continue
 		}
 		// A window lifted for a peek is home on purpose, not escaped.
-		if time.Since(p.At) < settle || s.lifted[h] {
+		if s.lifted[h] {
+			continue
+		}
+		if winapi.IsIconic(h) {
 			continue
 		}
 		r := winapi.WindowRect(h)
-		if winapi.IsIconic(h) {
+		// If a newly parked window already processed SetWindowPos and clamped
+		// itself onto the monitor edge (e.g. QQ Music stopping 100px inside
+		// the right edge), hide it immediately without waiting for settle.
+		if (r.Left != p.Spot.X || r.Top != p.Spot.Y) && winapi.MostlyOffscreen(r) {
+			s.logf("parked %x %q moved itself from %v to %v", h, winapi.Title(h), p.Spot, r)
+			p.Spot = winapi.Point{X: r.Left, Y: r.Top}
+			p.Clamped = true
+			if p.Owner == 0 {
+				s.stubborn[h] = true
+			}
+			if !p.Hidden && desk.Intersects(r) && winapi.OnAnyMonitor(r) {
+				if s.hideStubborn(h, &p) {
+					s.logf("hid stubborn parked %x %q layered=%v at %v", h, winapi.Title(h), p.Layered, r)
+				}
+			}
+			s.parked[h] = p
+			if p.Owner == 0 && p.Hidden {
+				for w, q := range s.group(h) {
+					if w != h && !q.Hidden && winapi.OnAnyMonitor(winapi.WindowRect(w)) {
+						if s.hideStubborn(w, &q) {
+							q.Clamped = true
+							s.parked[w] = q
+						}
+					}
+				}
+			}
+			changed = true
+			continue
+		}
+		if time.Since(p.At) < settle {
 			continue
 		}
 		if r.Left == p.Spot.X && r.Top == p.Spot.Y {
 			if p.Clamped {
-				// Already handled as a self-clamping app; do not ping-pong moves
-				// or rewrite the journal every tick.
+				// Already handled as a self-clamping app; ensure it stays hidden
+				// if visible on a monitor and avoid move/save ping-pong.
+				if !p.Hidden && desk.Intersects(r) && winapi.OnAnyMonitor(r) {
+					if s.hideStubborn(h, &p) {
+						s.parked[h] = p
+					}
+				}
 				continue
 			}
 			if !desk.Intersects(r) || !winapi.OnAnyMonitor(r) {
@@ -616,27 +794,9 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 			}
 			continue
 		}
-		if winapi.MostlyOffscreen(r) {
-			// Some apps, QQ Music among them, clamp WM_WINDOWPOSCHANGING and
-			// stop at the monitor edge. Accept where it stopped (avoiding a
-			// move/save ping-pong) and clip its region to 0x0 so the peeking
-			// strip is invisible and click-through until Unpark/Lift/Restore.
-			s.logf("parked %x %q moved itself from %v to %v", h, winapi.Title(h), p.Spot, r)
-			p.Spot = winapi.Point{X: r.Left, Y: r.Top}
-			p.Clamped = true
-			if !p.Clipped && desk.Intersects(r) && winapi.OnAnyMonitor(r) {
-				if winapi.HideWindowRgn(h) {
-					p.Clipped = true
-					s.logf("clipped stubborn parked %x %q at %v", h, winapi.Title(h), r)
-				}
-			}
-			s.parked[h] = p
-			changed = true
-			continue
-		}
 		s.logf("parked %x %q escaped to %v", h, winapi.Title(h), r)
-		if p.Clipped {
-			winapi.ResetWindowRgn(h)
+		if p.Hidden {
+			s.unhideStubborn(h, &p)
 		}
 		delete(s.parked, h)
 		changed = true
@@ -710,6 +870,7 @@ func (s *Service) Recover() {
 	}
 	for _, e := range entries {
 		if h, p, ok := journalHome(e); ok {
+			winapi.RecoverLayered(h)
 			winapi.ResetWindowRgn(h)
 			s.sendHome(h, p)
 			winapi.Redraw(h)
@@ -731,6 +892,7 @@ func Rescue(dir string) int {
 	n := 0
 	for _, e := range entries {
 		if h, p, ok := journalHome(e); ok {
+			winapi.RecoverLayered(h)
 			winapi.ResetWindowRgn(h)
 			place(h, p)
 			winapi.Redraw(h)
@@ -766,31 +928,240 @@ func journalHome(e entry) (winapi.HWND, winapi.Point, bool) {
 	if (r.Left != e.SpotX || r.Top != e.SpotY) && !winapi.MostlyOffscreen(r) {
 		return 0, winapi.Point{}, false
 	}
-	home := onDesktop(winapi.Rect{Left: e.HomeX, Top: e.HomeY, Right: e.HomeX + r.W(), Bottom: e.HomeY + r.H()})
+	home := onDesktopFor(h, winapi.Rect{Left: e.HomeX, Top: e.HomeY, Right: e.HomeX + r.W(), Bottom: e.HomeY + r.H()})
 	return h, winapi.Point{X: home.Left, Y: home.Top}, true
 }
 
-// onDesktop returns where a window can go back to: its home, or, for a
-// home the displays hardly show, the nearest place they show it whole. A
-// home on a display that has gone since moves to the primary one.
+// onDesktop returns where a window can go back to, pulling any window that
+// overflows its display back near the monitor's center.
 func onDesktop(home winapi.Rect) winapi.Rect {
-	switch {
-	case !winapi.OnAnyMonitor(home):
-		return centerOnPrimary(home)
-	case winapi.MostlyOffscreen(home):
-		return winapi.FitOnScreen(home)
-	}
-	return home
+	return onDesktopFor(0, home)
 }
 
-func centerOnPrimary(r winapi.Rect) winapi.Rect {
-	mons := winapi.Monitors()
-	if len(mons) == 0 {
-		return r
+func onDesktopFor(h winapi.HWND, home winapi.Rect) winapi.Rect {
+	if h != 0 && winapi.IsZoomed(h) {
+		return home
 	}
-	w := mons[0].Work
-	x := w.Left + max(0, (w.W()-r.W())/2)
-	y := w.Top + max(0, (w.H()-r.H())/2)
+	return onDesktopIn(home, winapi.Monitors(), uintptr(h))
+}
+
+// onDesktopIn returns home unchanged when its visible frame fits cleanly on
+// the connected displays; if any edge clips into the void outside all
+// displays (or past the monitor's work-area top/bottom), it brings the window
+// back near the center of its target display with a subtle per-window stagger
+// so multiple rescued windows do not pile on the exact same pixel.
+func onDesktopIn(home winapi.Rect, mons []winapi.Monitor, seed uintptr) winapi.Rect {
+	return onDesktopInAvoiding(home, mons, seed, nil)
+}
+
+func onDesktopInAvoiding(home winapi.Rect, mons []winapi.Monitor, seed uintptr, peers []winapi.Point) winapi.Rect {
+	if len(mons) == 0 || home.Empty() {
+		return home
+	}
+	mon, ok := targetMonitor(home, mons)
+	if !ok {
+		return centerNearMonitorAvoiding(home, mons[0], seed, peers)
+	}
+	if !overflowsMonitors(home, mon, mons) {
+		return home
+	}
+	return centerNearMonitorAvoiding(home, mon, seed, peers)
+}
+
+// targetMonitor returns the monitor that shares the largest visible area with
+// r, or false when r does not overlap any connected monitor at all.
+func targetMonitor(r winapi.Rect, mons []winapi.Monitor) (winapi.Monitor, bool) {
+	var best winapi.Monitor
+	var bestArea int64
+	for _, m := range mons {
+		w := int64(min(r.Right, m.Monitor.Right) - max(r.Left, m.Monitor.Left))
+		h := int64(min(r.Bottom, m.Monitor.Bottom) - max(r.Top, m.Monitor.Top))
+		if w > 0 && h > 0 && w*h > bestArea {
+			best, bestArea = m, w*h
+		}
+	}
+	return best, bestArea > 0
+}
+
+func pointOnAny(x, y int32, mons []winapi.Monitor) bool {
+	p := winapi.Point{X: x, Y: y}
+	for _, m := range mons {
+		if m.Monitor.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// overflowsMonitors reports whether r's visible body (inset past Windows'
+// invisible resize shadow borders) clips past the connected monitors or the
+// top/bottom of its monitor's work area.
+func overflowsMonitors(r winapi.Rect, mon winapi.Monitor, mons []winapi.Monitor) bool {
+	scale := max(mon.Scale(), 1.0)
+	margin := int32(16 * scale)
+	topPad := int32(8 * scale)
+	// Shrink symmetrically past DWM invisible borders while keeping a valid
+	// interior box even for tiny windows.
+	mx := min(margin, max(r.W()/4, 0))
+	my := min(margin, max(r.H()/4, 0))
+	vis := winapi.Rect{
+		Left:   r.Left + mx,
+		Top:    r.Top + min(topPad, my),
+		Right:  r.Right - mx,
+		Bottom: r.Bottom - my,
+	}
+	if vis.Empty() {
+		return false
+	}
+	midY := vis.Top + vis.H()/2
+	if !pointOnAny(vis.Left, midY, mons) || !pointOnAny(vis.Right-1, midY, mons) {
+		return true
+	}
+	work := mon.Work
+	if work.Empty() {
+		work = mon.Monitor
+	}
+	if vis.Top < work.Top {
+		return true
+	}
+	if vis.Bottom > work.Bottom && r.H() <= work.H() {
+		return true
+	}
+	return false
+}
+
+// centerNearMonitor places r near the center of mon.Monitor with a gentle
+// deterministic-per-window stagger, clamped strictly inside mon.Work so it
+// never overlaps the sidebar, taskbar, or screen edges.
+func centerNearMonitor(r winapi.Rect, mon winapi.Monitor, seed uintptr) winapi.Rect {
+	return centerNearMonitorAvoiding(r, mon, seed, nil)
+}
+
+// centerNearMonitorAvoiding places r near the center of mon.Monitor while
+// steering clear of sibling window corners in peers by at least a comfortable
+// clickable margin (deadX/deadY) so stacked windows are visibly staggered and
+// easy to click (never buried or left as a tiny sliver).
+func centerNearMonitorAvoiding(r winapi.Rect, mon winapi.Monitor, seed uintptr, peers []winapi.Point) winapi.Rect {
+	work := mon.Work
+	if work.Empty() {
+		work = mon.Monitor
+	}
+	scale := max(mon.Scale(), 1.0)
+	cx := mon.Monitor.Left + mon.Monitor.W()/2
+	cy := mon.Monitor.Top + mon.Monitor.H()/2
+	maxX := work.Right - r.W()
+	maxY := work.Bottom - r.H()
+	clamp := func(x, y int32) (int32, int32) {
+		if r.W() >= work.W() {
+			x = work.Left
+		} else {
+			x = max(work.Left, min(x, maxX))
+		}
+		if r.H() >= work.H() {
+			y = work.Top
+		} else {
+			y = max(work.Top, min(y, maxY))
+		}
+		return x, y
+	}
+	var h uint64
+	var jx, jy int32
+	if seed != 0 {
+		h = uint64(seed)*0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
+		h ^= h >> 30
+		h *= 0xbf58476d1ce4e5b9
+		h ^= h >> 27
+		const spreadX, spreadY = 48, 30
+		jx = int32(float64(int64(h%uint64(2*spreadX+1))-spreadX) * scale)
+		jy = int32(float64(int64((h>>16)%uint64(2*spreadY+1))-spreadY) * scale)
+	}
+	bx, by := clamp(cx-r.W()/2+jx, cy-r.H()/2+jy)
+	if len(peers) == 0 {
+		return winapi.Rect{Left: bx, Top: by, Right: bx + r.W(), Bottom: by + r.H()}
+	}
+	deadX := int32(76 * scale)
+	deadY := int32(48 * scale)
+	stepX := int32(112 * scale)
+	stepY := int32(58 * scale)
+	// Build organic candidates around the monitor center: left, right, up,
+	// down, diagonals (1st & 2nd ring), plus opposite work-area corners as
+	// fallback for very wide windows with tight slack.
+	signX := int32(1)
+	if (h>>8)&1 != 0 {
+		signX = -1
+	}
+	signY := int32(1)
+	if (h>>9)&1 != 0 {
+		signY = -1
+	}
+	raw := [][2]int32{
+		{bx, by},
+		{bx + signX*stepX, by + signY*stepY},
+		{bx - signX*stepX, by - signY*stepY},
+		{bx + signX*stepX, by - signY*stepY},
+		{bx - signX*stepX, by + signY*stepY},
+		{bx + signX*stepX, by},
+		{bx - signX*stepX, by},
+		{bx, by + signY*stepY},
+		{bx, by - signY*stepY},
+		{bx + signX*2*stepX, by + signY*stepY},
+		{bx - signX*2*stepX, by - signY*stepY},
+		{bx + signX*2*stepX, by},
+		{bx - signX*2*stepX, by},
+		{bx + signX*stepX, by + signY*2*stepY},
+		{bx - signX*stepX, by - signY*2*stepY},
+		{work.Left, work.Top},
+		{maxX, work.Top},
+		{work.Left, maxY},
+		{maxX, maxY},
+	}
+	abs32 := func(v int32) int32 {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	bestClear := false
+	bestClearDist := int64(1 << 62)
+	bestClearX, bestClearY := bx, by
+	bestFallbackScore := float64(-1)
+	bestFallbackX, bestFallbackY := bx, by
+
+	for _, cand := range raw {
+		x, y := clamp(cand[0], cand[1])
+		clearAll := true
+		minRatio := 1e9
+		for _, p := range peers {
+			dx := abs32(x - p.X)
+			dy := abs32(y - p.Y)
+			if dx < deadX && dy < deadY {
+				clearAll = false
+			}
+			rx := float64(dx) / float64(max(deadX, 1))
+			ry := float64(dy) / float64(max(deadY, 1))
+			ratio := max(rx, ry)
+			if ratio < minRatio {
+				minRatio = ratio
+			}
+		}
+		cdx := int64(x - bx)
+		cdy := int64(y - by)
+		cdist := cdx*cdx + cdy*cdy
+		if clearAll {
+			if !bestClear || cdist < bestClearDist {
+				bestClear = true
+				bestClearDist = cdist
+				bestClearX, bestClearY = x, y
+			}
+		} else if minRatio > bestFallbackScore {
+			bestFallbackScore = minRatio
+			bestFallbackX, bestFallbackY = x, y
+		}
+	}
+	x, y := bestFallbackX, bestFallbackY
+	if bestClear {
+		x, y = bestClearX, bestClearY
+	}
 	return winapi.Rect{Left: x, Top: y, Right: x + r.W(), Bottom: y + r.H()}
 }
 
@@ -809,6 +1180,10 @@ func (s *Service) parkOne(h, owner winapi.HWND, place func(r winapi.Rect) (home 
 		return false
 	}
 	home, spot := place(r)
+	if owner == 0 {
+		home = s.resolveHome(h, home, nil)
+		spot = spotFor(home)
+	}
 	if !move(h, spot) {
 		return false
 	}

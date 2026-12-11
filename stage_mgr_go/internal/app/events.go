@@ -160,7 +160,7 @@ func (a *App) wantsWinDesktop() bool {
 }
 
 func (a *App) wantsDesktopClick() bool {
-	return a.settings.ClickDesktopClears && !a.quitting && slices.ContainsFunc(a.displays, a.managed)
+	return (a.settings.ClickDesktopClears || a.settings.HideInactive) && !a.quitting && slices.ContainsFunc(a.displays, a.managed)
 }
 
 func (a *App) syncDesktopClick() {
@@ -584,12 +584,114 @@ func (a *App) restoreSetFor(d *display) *set {
 	return nil
 }
 
+// isTrayClick reports whether a left mouse click landed on a taskbar or system
+// tray overflow popup (the notification area).
+func isTrayClick(c winapi.DesktopClick) bool {
+	return winapi.IsTrayWindow(c.DownTop) || winapi.IsTrayWindow(c.UpTop) ||
+		winapi.PointOnTaskbar(c.DownPt) || winapi.PointOnTaskbar(c.UpPt)
+}
+
+// onTrayLeftClick notes a left click on the taskbar or tray notification area
+// so any parked window woken, toggled, or raised by that click/double-click
+// switches cleanly onto the stage.
+func (a *App) onTrayLeftClick() {
+	a.lastTrayClick = time.Now()
+	a.trayTopParked = 0
+	for _, w := range a.windows {
+		if a.park != nil && a.park.IsParked(w.HWND) {
+			a.trayTopParked = w.HWND
+		}
+		break
+	}
+	if a.trayWakeTimer != nil {
+		a.trayWakeTimer.Stop()
+	}
+	a.trayWakeTimer = after(180*time.Millisecond, a.checkTrayWake)
+}
+
+// checkTrayWake handles tray apps (e.g. DingTalk/WeChat) that raise a parked
+// window to the top of the Z-order without Windows granting foreground focus.
+func (a *App) checkTrayWake() {
+	a.trayWakeTimer = nil
+	if !a.ready || a.quitting || a.busy() || a.park == nil || time.Since(a.lastTrayClick) > 500*time.Millisecond {
+		return
+	}
+	if fg := catalog.RootOwner(winapi.Foreground()); fg != 0 && a.park.IsParked(fg) {
+		a.wakeParkedWindow(fg)
+		return
+	}
+	ws := a.cat.Windows()
+	if len(ws) > 0 {
+		top := ws[0].HWND
+		if a.park.IsParked(top) && top != a.trayTopParked {
+			a.wakeParkedWindow(top)
+		}
+	}
+}
+
+// wakeParkedWindow brings a parked window's app onto its display's stage and
+// activates it.
+func (a *App) wakeParkedWindow(root winapi.HWND) bool {
+	if !a.ready || a.quitting || a.busy() || root == 0 || a.park == nil || !a.park.IsParked(root) {
+		return false
+	}
+	a.windows = a.cat.Windows()
+	w, ok := a.listed(root)
+	if !ok {
+		return false
+	}
+	d := a.displayOf(w)
+	if d == nil || !a.managed(d) {
+		return false
+	}
+	if d.model.OnStage(w.App) {
+		a.park.Unpark(w.HWND)
+		winapi.Activate(w.HWND)
+		a.refreshSoon()
+		return true
+	}
+	debugf("tray wake parked %x %q on %s", w.HWND, w.Title, d.mon.Device)
+	a.fg.h = 0
+	if a.fg.timer != nil {
+		a.fg.timer.Stop()
+		a.fg.timer = nil
+	}
+	a.switchStage(d, d.model.Coming(w.App, a.settings.Companion(w.Exe)), w.HWND, true, false)
+	return true
+}
+
+// onParkedShow switches to a parked window when its app re-shows it (for
+// example after clicking/double-clicking its system tray icon).
+func (a *App) onParkedShow(h winapi.HWND) {
+	if !a.ready || a.quitting || a.park == nil || h == 0 || winapi.Root(h) != h {
+		return
+	}
+	root := catalog.RootOwner(h)
+	if root == 0 || !a.park.IsParked(root) {
+		return
+	}
+	if time.Since(a.lastTrayClick) <= 700*time.Millisecond {
+		a.wakeParkedWindow(root)
+	}
+}
+
 // onDesktopClick handles a non-drag left click from the mouse hook, toggling
 // between clearing visible windows to reveal the desktop and restoring the
 // most recent surviving window when the desktop is already empty.
 func (a *App) onDesktopClick(c winapi.DesktopClick) {
-	if !a.ready || a.quitting || !a.settings.ClickDesktopClears || a.hold == holdOverview {
+	if !a.ready || a.quitting || a.hold == holdOverview {
 		traceClick("skip pt=%v: ready=%v quitting=%v on=%v hold=%v", c.UpPt, a.ready, a.quitting, a.settings.ClickDesktopClears, a.hold)
+		a.desktopClicks.reset()
+		return
+	}
+	if isTrayClick(c) {
+		a.desktopClicks.reset()
+		if a.settings.HideInactive {
+			a.onTrayLeftClick()
+		}
+		return
+	}
+	if !a.settings.ClickDesktopClears {
 		a.desktopClicks.reset()
 		return
 	}
@@ -1189,6 +1291,8 @@ func (a *App) onWinEvent(event uint32, h winapi.HWND) {
 			return
 		}
 		a.noteClosed(h)
+	case winapi.EventObjectShow:
+		a.onParkedShow(h)
 	case winapi.EventObjectHide:
 		a.noteClosed(h)
 	case winapi.EventSystemMoveSizeEnd:
@@ -1281,6 +1385,12 @@ func (a *App) onForeground(h winapi.HWND) {
 	}
 	debugf("foreground %x %q at %v iconic=%v parked=%v", h, winapi.ClassName(h), winapi.WindowRect(h), winapi.IsIconic(h), a.park.IsParked(catalog.RootOwner(h)))
 	if catalog.IsDesktop(h) || winapi.IsTaskbar(h) {
+		// If the user is double-clicking a tray icon and click #1 already
+		// activated a parked window, click #2 landing back on the taskbar
+		// must not cancel switching to that parked window.
+		if winapi.IsTaskbar(h) && a.fg.h != 0 && a.park != nil && a.park.IsParked(catalog.RootOwner(a.fg.h)) {
+			return
+		}
 		// Desktop or taskbar became foreground (Win+D, Show Desktop, FocusDesktopShell,
 		// or clicking wallpaper/taskbar). Stop any pending foreground follow or refill
 		// so nothing bounces back onto the desktop.
@@ -1314,8 +1424,12 @@ func (a *App) settleForeground() {
 	// itself in front once more after the window it switched to. The window
 	// in front now is the one to follow.
 	if fg := winapi.Foreground(); h != 0 && fg != 0 && fg != h {
-		debugf("foreground %x is %x now", h, fg)
-		h, a.fg.h = fg, fg
+		// Keep a pending parked window triggered by a tray click even if
+		// click #2 of a double-click momentarily focused the taskbar.
+		if !winapi.IsTaskbar(fg) || a.park == nil || !a.park.IsParked(catalog.RootOwner(h)) {
+			debugf("foreground %x is %x now", h, fg)
+			h, a.fg.h = fg, fg
+		}
 	}
 	if h == 0 || a.busy() || len(a.minimizing) > 0 {
 		debugf("foreground %x waits for the %v", h, a.hold)

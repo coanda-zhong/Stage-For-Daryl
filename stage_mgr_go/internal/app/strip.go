@@ -342,9 +342,8 @@ func (s *strip) approach(cur winapi.Point) {
 	on := d.mon.Work.Contains(cur) || s.rect.Contains(cur) || s.joined && d.mon.Monitor.Contains(cur)
 	if s.visible && s.shown && s.a.ready && !d.inOverview && d.viewW > 0 && on {
 		x, y := s.toLocal(cur)
-		r := footerButton(d.viewW, d.viewH, s.a.panel(), s.right())
+		_, r := s.footerRects(d.viewW, d.viewH)
 		if s.joined {
-			r = jointButton(d.viewW, d.viewH, s.a.panel())
 			r.H += s.cornerHeight()
 		}
 		near = panelNearness(rectDist(r, x, y))

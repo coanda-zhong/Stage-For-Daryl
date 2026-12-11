@@ -502,4 +502,9 @@ func TestDynamicCardHitRect(t *testing.T) {
 	if afterHit := s.hits[0]; afterHit.X+afterHit.W > reserveW+0.5 {
 		t.Fatalf("hit %+v did not shrink back inside reserveW %v after exit", afterHit, reserveW)
 	}
+	// The bottom overview panel must also stay strictly inside reserveW so it
+	// never covers a maximized window's bottom-left corner.
+	if s.footerHit.X+s.footerHit.W > reserveW+0.5 {
+		t.Fatalf("compact footerHit %+v spilled past reserveW %v", s.footerHit, reserveW)
+	}
 }

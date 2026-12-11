@@ -243,8 +243,17 @@ type App struct {
 	// space for single/double-click triggering.
 	desktopClicks     desktopClickCounter
 	lastDesktopToggle time.Time
+	// lastTrayClick / trayTopParked / trayWakeTimer track left clicks on the
+	// taskbar or system tray overflow so clicking or double-clicking a tray
+	// icon reliably wakes its parked window onto the stage.
+	lastTrayClick time.Time
+	trayTopParked winapi.HWND
+	trayWakeTimer *time.Timer
 	// gpuName caches the primary display adapter name detected at startup.
 	gpuName string
+	// lastDesk tracks the virtual desktop bounds to detect silent resolution
+	// changes (e.g. remote-control drivers that do not broadcast display change).
+	lastDesk winapi.Rect
 
 	// drag is the window the user is moving, if any.
 	drag *drag
@@ -312,6 +321,7 @@ func Start(o Options) *App {
 		calm:       map[winapi.HWND]bool{},
 		trayIcon:   o.TrayIcon,
 		sysLang:    i18n.FromLANGID(winapi.UILanguage()),
+		lastDesk:   winapi.VirtualScreen(),
 	}
 	a.settings = a.store.Load()
 	a.gpuName = winapi.PrimaryGPU()
@@ -639,9 +649,38 @@ func (a *App) displaysChanged() {
 	for _, o := range a.overviews() {
 		o.abort()
 	}
+	a.lastDesk = winapi.VirtualScreen()
 	a.syncDisplays()
 	a.park.ReparkVisible()
+	a.windows = a.cat.Windows()
+	a.recenterOverflowingOnStage()
 	a.refresh()
+}
+
+// recenterOverflowingOnStage brings any visible non-maximized on-stage window
+// that overflows the screen back near its display's center while staggering
+// away from sibling windows so multi-window apps stay clearly visible & easy
+// to click (e.g. after remote desktop changes screen resolution).
+func (a *App) recenterOverflowingOnStage() {
+	var peers []winapi.Point
+	var candidates []catalog.Window
+	for _, w := range a.windows {
+		if w.Iconic || a.park.IsParked(w.HWND) || winapi.IsZoomed(w.HWND) {
+			continue
+		}
+		if _, over := parking.FitCentered(w.HWND, w.Rect); over {
+			candidates = append(candidates, w)
+		} else {
+			peers = append(peers, winapi.Point{X: w.Rect.Left, Y: w.Rect.Top})
+		}
+	}
+	for _, w := range candidates {
+		if next, ok := parking.FitCenteredAvoiding(w.HWND, w.Rect, peers); ok {
+			debugf("recenter overflowing %x %q from %v to %v", w.HWND, w.Title, w.Rect, next)
+			winapi.MoveAsync(w.HWND, next.Left, next.Top)
+			peers = append(peers, winapi.Point{X: next.Left, Y: next.Top})
+		}
+	}
 }
 
 // initStage puts on each display's stage the app the user is in, or the
@@ -735,8 +774,21 @@ func (a *App) refresh() {
 	if len(a.queued) == 0 && a.restageNext() {
 		return
 	}
+	deskChanged := false
+	if desk := winapi.VirtualScreen(); !desk.Empty() {
+		if !a.lastDesk.Empty() && desk != a.lastDesk {
+			deskChanged = true
+			a.lastDesk = desk
+			a.park.ReparkVisible()
+		} else if a.lastDesk.Empty() {
+			a.lastDesk = desk
+		}
+	}
 	a.reparkEscaped()
 	a.windows = a.cat.Windows()
+	if deskChanged {
+		a.recenterOverflowingOnStage()
+	}
 	if a.followMoved() {
 		return
 	}

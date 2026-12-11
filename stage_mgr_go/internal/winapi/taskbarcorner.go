@@ -249,6 +249,20 @@ func IsTaskbar(h HWND) bool {
 	return c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"
 }
 
+// IsTrayWindow reports whether h belongs to a taskbar or system tray overflow
+// popup where users click or double-click notification area icons.
+func IsTrayWindow(h HWND) bool {
+	if h == 0 {
+		return false
+	}
+	switch ClassName(Root(h)) {
+	case "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+		"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland":
+		return true
+	}
+	return false
+}
+
 // TaskbarWindow returns the primary taskbar window handle, if present.
 func TaskbarWindow() HWND {
 	cls, _ := syscall.UTF16PtrFromString("Shell_TrayWnd")

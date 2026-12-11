@@ -200,3 +200,99 @@ func hiddenWindow(t *testing.T) winapi.HWND {
 func destroyWindow(h winapi.HWND) {
 	syscall.NewLazyDLL("user32.dll").NewProc("DestroyWindow").Call(uintptr(h))
 }
+
+func TestOnDesktopIn(t *testing.T) {
+	mon := winapi.Monitor{
+		Monitor: winapi.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080},
+		Work:    winapi.Rect{Left: 124, Top: 0, Right: 1920, Bottom: 1032},
+		DPI:     96,
+		Primary: true,
+	}
+	mons := []winapi.Monitor{mon}
+
+	// Normal window flush with right edge (+7px invisible DWM border) stays untouched.
+	flush := winapi.Rect{Left: 700, Top: 60, Right: 1927, Bottom: 980}
+	if got := onDesktopIn(flush, mons, 101); got != flush {
+		t.Fatalf("flush window moved to %+v, want %+v", got, flush)
+	}
+
+	// Window clipping past right edge (like after remote resolution change) is pulled
+	// back near monitor center and stays strictly inside Work.
+	clipped := winapi.Rect{Left: 600, Top: 10, Right: 2020, Bottom: 970}
+	got1 := onDesktopIn(clipped, mons, 0x1001)
+	if got1 == clipped {
+		t.Fatalf("clipped right-edge window was not pulled back: %+v", got1)
+	}
+	if got1.Left < mon.Work.Left || got1.Right > mon.Work.Right || got1.Top < mon.Work.Top || got1.Bottom > mon.Work.Bottom {
+		t.Fatalf("pulled-back window %+v outside work area %+v", got1, mon.Work)
+	}
+	cx := (got1.Left + got1.Right) / 2
+	if cx < 960-80 || cx > 960+80 {
+		t.Fatalf("pulled-back window center %d not near monitor center 960 (%+v)", cx, got1)
+	}
+
+	// Different windows receive staggered offsets so they do not stack identically.
+	got2 := onDesktopIn(clipped, mons, 0x2002)
+	if got1 == got2 {
+		t.Fatalf("different window seeds landed on identical rect %+v", got1)
+	}
+
+	// Peer-aware staggering guarantees an easy-to-click clearance (>=76px X or
+	// >=48px Y) from an existing sibling window near center (no overlap or tiny sliver).
+	peer := winapi.Point{X: got1.Left, Y: got1.Top}
+	gotAvoid := onDesktopInAvoiding(clipped, mons, 0x1001, []winapi.Point{peer})
+	dx := gotAvoid.Left - peer.X
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := gotAvoid.Top - peer.Y
+	if dy < 0 {
+		dy = -dy
+	}
+	if dx < 76 && dy < 48 {
+		t.Fatalf("peer-aware placement %+v too close to peer %+v (dx=%d, dy=%d)", gotAvoid, peer, dx, dy)
+	}
+	if gotAvoid.Left < mon.Work.Left || gotAvoid.Right > mon.Work.Right || gotAvoid.Top < mon.Work.Top || gotAvoid.Bottom > mon.Work.Bottom {
+		t.Fatalf("peer-aware placement %+v outside work area %+v", gotAvoid, mon.Work)
+	}
+
+	// Window straddling two connected monitors is left untouched.
+	mon2 := winapi.Monitor{
+		Monitor: winapi.Rect{Left: 1920, Top: 0, Right: 3840, Bottom: 1080},
+		Work:    winapi.Rect{Left: 1920, Top: 0, Right: 3840, Bottom: 1032},
+		DPI:     96,
+	}
+	straddle := winapi.Rect{Left: 1500, Top: 100, Right: 2400, Bottom: 900}
+	if got := onDesktopIn(straddle, []winapi.Monitor{mon, mon2}, 0x3003); got != straddle {
+		t.Fatalf("dual-monitor straddling window moved to %+v", got)
+	}
+}
+
+func TestHideRestoreAndRecoverLayered(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	h := hiddenWindow(t)
+	defer destroyWindow(h)
+
+	origEx := winapi.ExStyle(h)
+	st, ok := winapi.HideLayered(h)
+	if !ok {
+		t.Fatal("HideLayered failed on standard Win32 window")
+	}
+	if ex := winapi.ExStyle(h); ex&(winapi.WsExLayered|winapi.WsExTransparent) != winapi.WsExLayered|winapi.WsExTransparent {
+		t.Fatalf("expected layered+transparent bits set, got %#x", ex)
+	}
+	winapi.RestoreLayered(h, st)
+	if ex := winapi.ExStyle(h); ex != origEx {
+		t.Fatalf("RestoreLayered left exstyle %#x, want %#x", ex, origEx)
+	}
+
+	// Simulate unexpected termination while hidden: RecoverLayered must restore it.
+	if _, ok := winapi.HideLayered(h); !ok {
+		t.Fatal("second HideLayered failed")
+	}
+	winapi.RecoverLayered(h)
+	if ex := winapi.ExStyle(h); ex != origEx {
+		t.Fatalf("RecoverLayered left exstyle %#x, want %#x", ex, origEx)
+	}
+}
