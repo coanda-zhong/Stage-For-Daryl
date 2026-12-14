@@ -175,6 +175,7 @@ type Strings struct {
 	// which MinimizeToStripDesc explains.
 	MinimizeToStrip, MinimizeToStripDesc               string
 	MinimizeReturnPrevious, MinimizeReturnPreviousDesc string
+	KeepExplorerOnOpen, KeepExplorerOnOpenDesc         string
 	Animation, Quality, QualityDesc                   string
 	Low, LowSub, LowDesc                              string
 	Medium, MediumSub, MediumDesc                     string

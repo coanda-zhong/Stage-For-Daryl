@@ -249,6 +249,11 @@ type App struct {
 	lastTrayClick time.Time
 	trayTopParked winapi.HWND
 	trayWakeTimer *time.Timer
+	// explorerClicks / lastExplorerOpen detect double-clicks inside File
+	// Explorer so newly opened viewers (video/image/text) join Explorer on the
+	// stage instead of sending the folder off to the sidebar.
+	explorerClicks   desktopClickCounter
+	lastExplorerOpen time.Time
 	// gpuName caches the primary display adapter name detected at startup.
 	gpuName string
 	// lastDesk tracks the virtual desktop bounds to detect silent resolution

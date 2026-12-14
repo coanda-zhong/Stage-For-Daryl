@@ -108,6 +108,8 @@ var en = Strings{
 	MinimizeToStripDesc:        "Minimizing a window on the stage sends the stage's apps directly to the sidebar; when off, the window minimizes to the taskbar as usual.",
 	MinimizeReturnPrevious:     "Auto-restore previous window on minimize or close",
 	MinimizeReturnPreviousDesc: "When off (recommended), minimizing or closing the current window leaves a clean desktop — click blank desktop space to bring back the previous window whenever you want. When on, the previous stage pops up automatically.",
+	KeepExplorerOnOpen:         "Keep File Explorer on stage when opening files",
+	KeepExplorerOnOpenDesc:     "When opening a video, image, or document from File Explorer, the new window joins the stage alongside Explorer instead of tucking the folder away—so closing the preview leaves you right back in the folder.",
 
 	Animation:   "Animation",
 	Quality:     "Switch animation quality",

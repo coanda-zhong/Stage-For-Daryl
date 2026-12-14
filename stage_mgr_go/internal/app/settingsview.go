@@ -920,6 +920,15 @@ func (sw *settingsWindow) stagePane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		})
+		desc = tr.KeepExplorerOnOpenDesc
+		if !sw.s.HideInactive {
+			desc = tr.ClickDesktopNeedsHide
+		}
+		f.child(c, sw.s.HideInactive, tr.KeepExplorerOnOpen, desc, func(f form) {
+			if ui.Switch(c, &sw.s.KeepExplorerOnOpen).Disabled(f.disabled).Changed() {
+				sw.apply()
+			}
+		})
 	})
 	f.section(c, tr.Grouping, func() {
 		f.row(c, tr.SplitWindows, tr.SplitWindowsDesc, func() {

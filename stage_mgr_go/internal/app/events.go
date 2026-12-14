@@ -675,6 +675,54 @@ func (a *App) onParkedShow(h winapi.HWND) {
 	}
 }
 
+const explorerOpenWindow = 2500 * time.Millisecond
+
+func isExplorerWindow(w catalog.Window) bool {
+	return settings.ExeName(w.Exe) == "explorer"
+}
+
+func (a *App) stageHasExplorer(d *display) bool {
+	if d == nil {
+		return false
+	}
+	for _, g := range d.onStage {
+		if len(g.windows) > 0 && isExplorerWindow(g.front()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) noteExplorerClick(c winapi.DesktopClick) {
+	if c.DownTop != 0 {
+		root := catalog.RootOwner(c.DownTop)
+		if w, ok := a.listed(root); ok && isExplorerWindow(w) {
+			if a.explorerClicks.count(c.UpPt, c.Time, winapi.DoubleClickTime()) == 2 {
+				a.lastExplorerOpen = time.Now()
+			}
+			return
+		}
+	}
+	a.explorerClicks.reset()
+}
+
+// shouldJoinExplorer reports whether a foreground switch to w should join File
+// Explorer on display d's stage rather than tucking Explorer away—so opening
+// videos, images, or documents from Explorer keeps the folder ready underneath.
+func (a *App) shouldJoinExplorer(d *display, w catalog.Window, now time.Time) bool {
+	if !a.settings.KeepExplorerOnOpen || !a.settings.HideInactive || d == nil || isExplorerWindow(w) || !a.stageHasExplorer(d) {
+		return false
+	}
+	if !a.lastTrayClick.IsZero() && now.Sub(a.lastTrayClick) <= 1500*time.Millisecond {
+		return false
+	}
+	if !a.lastExplorerOpen.IsZero() && now.Sub(a.lastExplorerOpen) <= explorerOpenWindow {
+		return true
+	}
+	at, ok := a.seen[w.HWND]
+	return !ok || now.Sub(at) <= explorerOpenWindow
+}
+
 // onDesktopClick handles a non-drag left click from the mouse hook, toggling
 // between clearing visible windows to reveal the desktop and restoring the
 // most recent surviving window when the desktop is already empty.
@@ -686,10 +734,14 @@ func (a *App) onDesktopClick(c winapi.DesktopClick) {
 	}
 	if isTrayClick(c) {
 		a.desktopClicks.reset()
+		a.explorerClicks.reset()
 		if a.settings.HideInactive {
 			a.onTrayLeftClick()
 		}
 		return
+	}
+	if a.settings.HideInactive && a.settings.KeepExplorerOnOpen {
+		a.noteExplorerClick(c)
 	}
 	if !a.settings.ClickDesktopClears {
 		a.desktopClicks.reset()
@@ -1479,9 +1531,10 @@ func (a *App) settleForeground() {
 	}
 	// The app comes with the apps of its set, as on macOS. The system
 	// already brought its window up: the stage it leaves fades under it.
-	// A companion, as a TortoiseSVN dialog opened from the file manager,
-	// comes beside the stage instead and leaves it with its windows.
-	a.switchStage(d, d.model.Coming(w.App, a.settings.Companion(w.Exe)), w.HWND, false, true)
+	// A companion (or a file opened directly from File Explorer) comes beside
+	// the stage instead and leaves it with its windows.
+	companion := a.settings.Companion(w.Exe) || a.shouldJoinExplorer(d, w, time.Now())
+	a.switchStage(d, d.model.Coming(w.App, companion), w.HWND, false, true)
 }
 
 // noteClosed remembers a window that closed or hid while on a stage, for

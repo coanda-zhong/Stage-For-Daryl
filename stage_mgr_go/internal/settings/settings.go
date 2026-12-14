@@ -195,6 +195,10 @@ type Settings struct {
 	// after manually minimizing the stage's window(s). Off by default so
 	// minimizing reveals the desktop cleanly instead of popping another app.
 	MinimizeReturnPrevious bool `json:"minimizeReturnPrevious"`
+	// KeepExplorerOnOpen keeps File Explorer on the stage alongside a newly
+	// opened file viewer (video, image, text, etc.) when launched from Explorer,
+	// so closing the preview leaves you right back in the folder.
+	KeepExplorerOnOpen bool `json:"keepExplorerOnOpen"`
 	// IconScale sizes the app icons on the cards.
 	IconScale float64 `json:"iconScale"`
 	// Spacing is the gap between the cards of a strip, in DIPs at their
@@ -328,6 +332,7 @@ func Default() Settings {
 		IncludeMinimized:   true,
 		ShowCloseButton:    false,
 		FlashBadge:         true,
+		KeepExplorerOnOpen:   true,
 		GPU:                GPUAuto,
 		IconScale:          1,
 		Spacing:            20,

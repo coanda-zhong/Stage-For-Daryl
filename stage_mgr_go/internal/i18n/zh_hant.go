@@ -109,6 +109,8 @@ var zhHant = Strings{
 	MinimizeToStripDesc:        "最小化舞台上的視窗時，直接把舞台上的應用程式收進側邊欄；關閉時視窗照常最小化到工作列。",
 	MinimizeReturnPrevious:     "最小化或關閉後自動切回上一視窗",
 	MinimizeReturnPreviousDesc: "關閉時（推薦），最小化或關閉目前視窗後會停留在乾淨桌面，再按一下桌面空白處即可恢復上一視窗；開啟時則立即自動彈出上一視窗。",
+	KeepExplorerOnOpen:         "從檔案總管開啟檔案時保留資料夾",
+	KeepExplorerOnOpenDesc:     "在檔案總管中連按兩下開啟影片、圖片、文字等檔案時，新視窗直接與資料夾同台顯示，不把資料夾收進左側；看完關掉預覽即可繼續瀏覽下一個檔案。",
 
 	Animation:   "動畫",
 	Quality:     "切換動畫畫質",

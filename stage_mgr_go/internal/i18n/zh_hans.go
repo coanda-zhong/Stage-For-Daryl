@@ -108,6 +108,8 @@ var zhHans = Strings{
 	MinimizeToStripDesc:        "最小化舞台上的窗口时，直接把舞台上的应用收进侧边栏；关闭时窗口照常最小化到任务栏。",
 	MinimizeReturnPrevious:     "最小化或关闭后自动切回上一窗口",
 	MinimizeReturnPreviousDesc: "关闭时（推荐），最小化或关闭当前窗口后会停留在干净桌面，再点一下桌面空白处即可恢复上一窗口；开启时则立即自动弹出上一窗口。",
+	KeepExplorerOnOpen:         "从资源管理器打开文件时保留文件夹",
+	KeepExplorerOnOpenDesc:     "在资源管理器中双击打开视频、图片、文本等文件时，新窗口直接与文件夹同台显示，不把文件夹收进左侧；看完关掉预览即可继续浏览下一个文件。",
 
 	Animation:   "动画",
 	Quality:     "切换动画画质",

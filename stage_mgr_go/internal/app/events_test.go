@@ -223,3 +223,55 @@ func TestRestoreSetForFallsBackWhenLastAppClosed(t *testing.T) {
 		t.Fatalf("expected fallback to appZero after appA closed, got %+v", got)
 	}
 }
+
+func TestShouldJoinExplorer(t *testing.T) {
+	now := time.Now()
+	s := settings.Default()
+	explorerWin := catalog.Window{HWND: 10, App: "explorer", Exe: `C:\Windows\explorer.exe`}
+	d := &display{
+		mon:     winapi.Monitor{Device: "m1"},
+		onStage: []*group{{app: "explorer", name: "File Explorer", windows: []catalog.Window{explorerWin}}},
+	}
+	a := &App{
+		settings: s,
+		displays: []*display{d},
+		seen: map[winapi.HWND]time.Time{
+			20: now.Add(-30 * time.Second), // already-running app (e.g. Chrome or Photos)
+		},
+	}
+
+	brandNewViewer := catalog.Window{HWND: 30, App: "photos", Exe: `C:\Program Files\Photos.exe`}
+	if !a.shouldJoinExplorer(d, brandNewViewer, now) {
+		t.Fatal("brand-new viewer opened while Explorer is on stage should join Explorer")
+	}
+
+	oldApp := catalog.Window{HWND: 20, App: "chrome", Exe: `C:\Program Files\Chrome.exe`}
+	if a.shouldJoinExplorer(d, oldApp, now) {
+		t.Fatal("existing app switched via Alt+Tab without Explorer double-click should not join Explorer")
+	}
+
+	// Single-instance viewer reused via double-click in Explorer.
+	a.lastExplorerOpen = now.Add(-500 * time.Millisecond)
+	if !a.shouldJoinExplorer(d, oldApp, now) {
+		t.Fatal("reused single-instance viewer after Explorer double-click should join Explorer")
+	}
+
+	// Explicit taskbar/tray click overrides recent Explorer double-click.
+	a.lastTrayClick = now.Add(-200 * time.Millisecond)
+	if a.shouldJoinExplorer(d, oldApp, now) {
+		t.Fatal("taskbar/tray click must switch normally instead of joining Explorer")
+	}
+	a.lastTrayClick = time.Time{}
+
+	// Another File Explorer window keeps normal Explorer grouping instead of self-joining.
+	otherExplorer := catalog.Window{HWND: 40, App: "explorer#2", Exe: `C:\Windows\explorer.exe`}
+	if a.shouldJoinExplorer(d, otherExplorer, now) {
+		t.Fatal("another Explorer window should not trigger companion join")
+	}
+
+	// Turning off KeepExplorerOnOpen disables joining cleanly.
+	a.settings.KeepExplorerOnOpen = false
+	if a.shouldJoinExplorer(d, brandNewViewer, now) {
+		t.Fatal("KeepExplorerOnOpen=false must disable joining")
+	}
+}

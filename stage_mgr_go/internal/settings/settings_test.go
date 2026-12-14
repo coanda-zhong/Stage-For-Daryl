@@ -432,3 +432,18 @@ func TestStripMargin(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepExplorerOnOpen(t *testing.T) {
+	if !Default().KeepExplorerOnOpen {
+		t.Fatal("KeepExplorerOnOpen should default to true")
+	}
+	st := NewStore(t.TempDir())
+	s := Default()
+	s.KeepExplorerOnOpen = false
+	if err := st.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Load(); got.KeepExplorerOnOpen {
+		t.Fatal("KeepExplorerOnOpen=false did not persist across Save/Load")
+	}
+}
