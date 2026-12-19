@@ -1,7 +1,9 @@
 package app
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 )
@@ -44,5 +46,54 @@ func TestAppBarDriftTarget(t *testing.T) {
 	// Floating mode or right-side sidebar has workShift == 0.
 	if _, ok := appBarDriftTarget(prev, cur, work, 0); ok {
 		t.Fatal("zero work shift should not trigger drift guard")
+	}
+}
+
+func TestSnapshotDisplays(t *testing.T) {
+	base := []winapi.Monitor{{
+		Device:  `\\.\DISPLAY1`,
+		Monitor: winapi.Rect{Left: 0, Top: 0, Right: 1680, Bottom: 1050},
+		Work:    winapi.Rect{Left: 0, Top: 0, Right: 1680, Bottom: 1002},
+		DPI:     120,
+	}}
+	workChanged := []winapi.Monitor{{
+		Device:  `\\.\DISPLAY1`,
+		Monitor: winapi.Rect{Left: 0, Top: 0, Right: 1680, Bottom: 1050},
+		Work:    winapi.Rect{Left: 124, Top: 0, Right: 1680, Bottom: 1002},
+		DPI:     120,
+	}}
+	dpiChanged := []winapi.Monitor{{
+		Device:  `\\.\DISPLAY1`,
+		Monitor: winapi.Rect{Left: 0, Top: 0, Right: 1680, Bottom: 1050},
+		Work:    winapi.Rect{Left: 124, Top: 0, Right: 1680, Bottom: 1002},
+		DPI:     168,
+	}}
+	s0 := snapshotDisplays(base)
+	sWork := snapshotDisplays(workChanged)
+	sDPI := snapshotDisplays(dpiChanged)
+	if !slices.Equal(s0, sWork) {
+		t.Fatalf("Work rect change (e.g. AppBar reservation) must not alter snapshot: %+v vs %+v", s0, sWork)
+	}
+	if slices.Equal(s0, sDPI) {
+		t.Fatalf("DPI change must alter snapshot: %+v vs %+v", s0, sDPI)
+	}
+}
+
+func TestShouldAutoFitNewWindow(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	if !shouldAutoFitNewWindow(time.Time{}, t0, false, false) {
+		t.Fatal("unseen window should auto-fit")
+	}
+	if !shouldAutoFitNewWindow(t0, t0.Add(800*time.Millisecond), false, false) {
+		t.Fatal("window within grace period should auto-fit")
+	}
+	if shouldAutoFitNewWindow(t0, t0.Add(3*time.Second), false, false) {
+		t.Fatal("established window past grace period must not auto-fit")
+	}
+	if shouldAutoFitNewWindow(t0, t0.Add(200*time.Millisecond), true, false) {
+		t.Fatal("user-dragged window must not auto-fit")
+	}
+	if shouldAutoFitNewWindow(t0, t0.Add(200*time.Millisecond), false, true) {
+		t.Fatal("active drag must suppress auto-fit")
 	}
 }

@@ -118,8 +118,10 @@ type Strings struct {
 	RescueDone                       string // %d: how many windows
 	RescueNone                       string
 
-	Mode, ModeDesc                           string
-	Fixed, FixedDesc, Floating, FloatingDesc string
+	Mode, ModeDesc                               string
+	Fixed, FixedDesc, Floating, FloatingDesc     string
+	FixedAutoHide, FixedAutoHideDesc             string
+	FloatingAutoHide, FloatingAutoHideDesc       string
 	Width                                    string
 	WidthValue                               string // %.0f: DIPs
 	StripMargin, StripMarginDesc             string

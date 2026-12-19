@@ -1,9 +1,72 @@
 package app
 
 import (
+	"time"
+
+	"github.com/e1roy/stage_manager_for_windows/internal/catalog"
+	"github.com/e1roy/stage_manager_for_windows/internal/parking"
 	"github.com/e1roy/stage_manager_for_windows/internal/settings"
 	"github.com/e1roy/stage_manager_for_windows/internal/winapi"
 )
+
+// newWindowFitGrace is how long after a window first appears we automatically
+// recenter it if it spawns overflowing the current monitor (e.g. an app
+// restoring an off-screen parked coordinate after an unclean exit, or bounds
+// saved during an earlier higher-resolution remote session), covering both
+// immediate activation and delayed async session-restore setBounds calls.
+const newWindowFitGrace = 2500 * time.Millisecond
+
+func shouldAutoFitNewWindow(firstSeen, now time.Time, userDragged, dragging bool) bool {
+	if userDragged || dragging {
+		return false
+	}
+	if firstSeen.IsZero() {
+		return true
+	}
+	return now.Sub(firstSeen) <= newWindowFitGrace
+}
+
+func (a *App) visibleStagePeers(exclude winapi.HWND) []winapi.Point {
+	var peers []winapi.Point
+	for _, ow := range a.windows {
+		if ow.HWND == exclude || ow.Iconic || a.park.IsParked(ow.HWND) || winapi.IsZoomed(ow.HWND) {
+			continue
+		}
+		if _, over := parking.FitCentered(ow.HWND, ow.Rect); !over {
+			peers = append(peers, winapi.Point{X: ow.Rect.Left, Y: ow.Rect.Top})
+		}
+	}
+	return peers
+}
+
+func (a *App) fitNewOverflowingWindow(w *catalog.Window, peers []winapi.Point) (winapi.Point, bool) {
+	if w.Iconic || a.park.IsParked(w.HWND) || winapi.IsZoomed(w.HWND) || winapi.IsHung(w.HWND) {
+		return winapi.Point{}, false
+	}
+	next, ok := parking.FitCenteredAvoiding(w.HWND, w.Rect, peers)
+	if !ok {
+		return winapi.Point{}, false
+	}
+	oldRect := w.Rect
+	dx, dy := next.Left-oldRect.Left, next.Top-oldRect.Top
+	debugf("fit new overflowing %x %q from %v to %v", w.HWND, w.Title, oldRect, next)
+	parking.FitWindowAsync(w.HWND, oldRect, next)
+	for _, o := range catalog.OwnedWindows(w.HWND) {
+		if or := winapi.WindowRect(o); !or.Empty() && winapi.MostlyOffscreen(or) {
+			to := winapi.FitOnScreen(or.Offset(dx, dy))
+			winapi.MoveAsync(o, to.Left, to.Top)
+		}
+	}
+	w.Rect = next
+	w.Frame = w.Frame.Offset(dx, dy)
+	if next.W() < oldRect.W() {
+		w.Frame.Right -= oldRect.W() - next.W()
+	}
+	if next.H() < oldRect.H() {
+		w.Frame.Bottom -= oldRect.H() - next.H()
+	}
+	return winapi.Point{X: next.Left, Y: next.Top}, true
+}
 
 // closedWindowPos remembers where a program's window last rested before
 // closing, so a new window of the same program that Windows shifts rightward
@@ -65,7 +128,7 @@ func abs32(v int32) int32 {
 // trackAndFixDrift tracks normal window resting positions and pulls back
 // newly opened windows that Windows shifted rightward by the left fixed
 // AppBar's width.
-func (a *App) trackAndFixDrift(prevSeen map[winapi.HWND]bool) {
+func (a *App) trackAndFixDrift(prevSeen map[winapi.HWND]bool, now time.Time) {
 	if a.lastPos == nil {
 		a.lastPos = map[string]closedWindowPos{}
 	}
@@ -120,6 +183,9 @@ func (a *App) trackAndFixDrift(prevSeen map[winapi.HWND]bool) {
 					delete(a.lastPos, w.Program)
 				}
 			}
+		}
+		if shouldAutoFitNewWindow(a.seen[w.HWND], now, a.userDragged[w.HWND], a.drag != nil) {
+			a.fitNewOverflowingWindow(w, a.visibleStagePeers(w.HWND))
 		}
 		if a.drag == nil || a.drag.h != w.HWND {
 			a.livePos[w.HWND] = struct {

@@ -158,6 +158,13 @@ const (
 // Settings are the user's preferences.
 type Settings struct {
 	Mode Mode `json:"mode"`
+	// FixedAutoHide keeps the AppBar desktop-icon reservation in Fixed mode
+	// while sliding the strip aside whenever a window overlaps its band.
+	FixedAutoHide bool `json:"fixedAutoHide"`
+	// FloatingAutoHide keeps a Floating strip hidden when idle (even on an
+	// empty desktop) so desktop icons stay uncovered, revealing only on edge
+	// hover, switches, or drags.
+	FloatingAutoHide bool `json:"floatingAutoHide"`
 	// Width of a strip in DIPs.
 	Width float64 `json:"width"`
 	// StripMargin controls how tightly Windows' work area hugs the fixed strip
@@ -373,6 +380,18 @@ func (s Settings) SideOf(device string) Side {
 		return Right
 	}
 	return Left
+}
+
+// StripAutoHides reports whether the strip slides out of view automatically
+// rather than staying pinned.
+func (s Settings) StripAutoHides() bool {
+	return s.Mode == Floating || (s.Mode == Fixed && s.FixedAutoHide)
+}
+
+// TracksCovered reports whether window coverage of the strip band is tracked
+// to trigger auto-hide.
+func (s Settings) TracksCovered() bool {
+	return (s.Mode == Floating && !s.FloatingAutoHide) || (s.Mode == Fixed && s.FixedAutoHide)
 }
 
 // Normalize clamps values into their ranges and fills what is missing.

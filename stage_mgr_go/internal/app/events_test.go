@@ -250,8 +250,9 @@ func TestShouldJoinExplorer(t *testing.T) {
 		t.Fatal("existing app switched via Alt+Tab without Explorer double-click should not join Explorer")
 	}
 
-	// Single-instance viewer reused via double-click in Explorer.
-	a.lastExplorerOpen = now.Add(-500 * time.Millisecond)
+	// Single-instance viewer reused via double-click in Explorer (including slower
+	// 3.2s Excel/video file launch).
+	a.lastExplorerOpen = now.Add(-3200 * time.Millisecond)
 	if !a.shouldJoinExplorer(d, oldApp, now) {
 		t.Fatal("reused single-instance viewer after Explorer double-click should join Explorer")
 	}

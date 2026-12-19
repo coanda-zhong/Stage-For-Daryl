@@ -154,7 +154,13 @@ func (s *strip) place() {
 		if right {
 			r.Left, r.Right = res.Right-width, res.Right
 		}
-		s.shown = true
+		if !s.a.settings.FixedAutoHide || !s.d.covered {
+			if !s.shown {
+				s.shown = true
+				s.away = false
+				s.win.Invalidate()
+			}
+		}
 	} else {
 		if s.bar.Registered() {
 			s.bar.Remove()
@@ -262,7 +268,7 @@ func (s *strip) poll(cur winapi.Point, now time.Time) {
 		s.a.freshenStage(s.d)
 	}
 	s.wasInside = inside
-	if s.a.settings.Mode == settings.Floating {
+	if s.a.settings.StripAutoHides() {
 		m := s.d.mon.Monitor
 		x0 := m.Left
 		if s.placed {
@@ -291,8 +297,7 @@ func (s *strip) poll(cur winapi.Point, now time.Time) {
 		if c := s.a.cardDrag; c != nil && c.aim == aimMove && c.to == s.d {
 			s.lastInside = now
 		}
-		want := now.Sub(s.lastInside) < autoHide || now.Before(s.holdUntil) || s.dragging ||
-			(!s.d.covered && s.d.waiting() > 0 && s.a.ready)
+		want := s.wantShown(now)
 		s.setShown(want)
 		// The window hides only once the slide has stopped. Hidden while
 		// it still moves, the window keeps the frame it asked for waiting
@@ -416,17 +421,57 @@ func (s *strip) over(p winapi.Point) bool {
 	return inside(s.footerHit, x, y, 0)
 }
 
+// wantShown reports whether an auto-hiding strip (Floating mode or Fixed mode
+// with FixedAutoHide) should currently stay slid in on screen.
+func (s *strip) wantShown(now time.Time) bool {
+	if !s.a.settings.StripAutoHides() {
+		return true
+	}
+	if now.Sub(s.lastInside) < autoHide || now.Before(s.holdUntil) || s.dragging {
+		return true
+	}
+	if s.a.settings.Mode == settings.Fixed {
+		return !s.d.covered
+	}
+	if s.a.settings.FloatingAutoHide {
+		return false
+	}
+	return !s.d.covered && s.d.waiting() > 0 && s.a.ready
+}
+
 // cardBand is the band of the screen the cards take, in pixels: a window
-// over it covers the strip, one lower on the screen does not.
+// over it covers the strip, one lower on the screen does not. In Fixed mode,
+// it uses the reserved work-area band with a small stage-facing tolerance so
+// maximized or snapped windows abutting the band edge never trigger auto-hide.
 func (s *strip) cardBand() winapi.Rect {
 	cards := s.d.layout.cards
 	if len(cards) == 0 {
+		if s.a.settings.Mode == settings.Fixed && !s.reserveRect.Empty() {
+			return s.fixedCoverBand(s.reserveRect)
+		}
 		return winapi.Rect{}
 	}
 	top := cards[0].Y
 	bottom := cards[len(cards)-1].Y + cards[len(cards)-1].H
 	b := s.toPixels(ui.Rect{Y: top, H: bottom - top})
+	if s.a.settings.Mode == settings.Fixed && !s.reserveRect.Empty() {
+		b.Left, b.Right = s.reserveRect.Left, s.reserveRect.Right
+		return s.fixedCoverBand(b)
+	}
 	b.Left, b.Right = s.rect.Left, s.rect.Right
+	return b
+}
+
+func (s *strip) fixedCoverBand(b winapi.Rect) winapi.Rect {
+	const edgeTolerance = 4
+	if b.W() <= edgeTolerance*2 {
+		return b
+	}
+	if s.placed {
+		b.Left += edgeTolerance
+	} else {
+		b.Right -= edgeTolerance
+	}
 	return b
 }
 

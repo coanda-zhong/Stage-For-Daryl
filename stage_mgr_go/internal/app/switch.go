@@ -500,6 +500,7 @@ func (a *App) request(act action, d *display, s *set) {
 func (a *App) pick(d *display, s *set) {
 	a.desktopHoldUntil = time.Time{}
 	a.minimizeGuardUntil = time.Time{}
+	a.lastExplorerOpen = time.Time{}
 	a.switchStage(d, s.names(), s.front().HWND, true, false)
 }
 
@@ -519,6 +520,7 @@ func (a *App) requestOverview(d *display) {
 func (a *App) join(d *display, s *set) {
 	a.desktopHoldUntil = time.Time{}
 	a.minimizeGuardUntil = time.Time{}
+	a.lastExplorerOpen = time.Time{}
 	next := append(a.heading(d), s.names()...)
 	a.switchStage(d, next, s.front().HWND, true, false)
 }

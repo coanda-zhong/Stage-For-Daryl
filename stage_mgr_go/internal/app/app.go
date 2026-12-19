@@ -177,8 +177,10 @@ type App struct {
 	seen     map[winapi.HWND]time.Time   // when a window was first listed
 	prevApp  map[winapi.HWND]string      // last observed w.App per window, for late AppUserModelID rekeying
 	lost     map[winapi.HWND]time.Time   // when a window was first seen off every display, unparked
-	warming  map[winapi.HWND]winapi.Rect // iconic windows temporarily off-screen for thumbnail warmup
-	warmed   map[winapi.HWND]bool        // iconic windows already warmed once while minimized
+	warming     map[winapi.HWND]winapi.Rect // iconic windows temporarily off-screen for thumbnail warmup
+	warmed      map[winapi.HWND]bool        // iconic windows already warmed once while minimized
+	wasIconic   map[winapi.HWND]bool        // windows seen minimized on previous refresh, for post-restore screen fit
+	userDragged map[winapi.HWND]bool        // windows manually dragged by the user during their lifetime
 	lastPos  map[string]closedWindowPos
 	livePos  map[winapi.HWND]struct {
 		prog   string
@@ -256,9 +258,11 @@ type App struct {
 	lastExplorerOpen time.Time
 	// gpuName caches the primary display adapter name detected at startup.
 	gpuName string
-	// lastDesk tracks the virtual desktop bounds to detect silent resolution
-	// changes (e.g. remote-control drivers that do not broadcast display change).
-	lastDesk winapi.Rect
+	// lastMons tracks every connected display's device name, physical bounds, and
+	// DPI (excluding Work so our own AppBar reservation never self-triggers) to
+	// detect resolution or scaling changes even when Windows/remote drivers
+	// omit display-change broadcasts.
+	lastMons []displaySnap
 
 	// drag is the window the user is moving, if any.
 	drag *drag
@@ -312,21 +316,24 @@ type Options struct {
 
 // Start sets Stage Manager up. Call it once the app is ready, on the main thread.
 func Start(o Options) *App {
+	winapi.PrioritizeShutdown()
 	a := &App{
-		store:      settings.NewStore(o.DataDir),
-		cat:        catalog.New(),
-		park:       parking.New(o.DataDir),
-		media:      newMedia(),
-		seen:       map[winapi.HWND]time.Time{},
-		lost:       map[winapi.HWND]time.Time{},
-		warming:    map[winapi.HWND]winapi.Rect{},
-		warmed:     map[winapi.HWND]bool{},
-		queued:     map[*display]*switchRequest{},
+		store:       settings.NewStore(o.DataDir),
+		cat:         catalog.New(),
+		park:        parking.New(o.DataDir),
+		media:       newMedia(),
+		seen:        map[winapi.HWND]time.Time{},
+		lost:        map[winapi.HWND]time.Time{},
+		warming:     map[winapi.HWND]winapi.Rect{},
+		warmed:      map[winapi.HWND]bool{},
+		wasIconic:   map[winapi.HWND]bool{},
+		userDragged: map[winapi.HWND]bool{},
+		queued:      map[*display]*switchRequest{},
 		minimizing: map[winapi.HWND]*minimizeTarget{},
 		calm:       map[winapi.HWND]bool{},
 		trayIcon:   o.TrayIcon,
 		sysLang:    i18n.FromLANGID(winapi.UILanguage()),
-		lastDesk:   winapi.VirtualScreen(),
+		lastMons:   snapshotDisplays(winapi.Monitors()),
 	}
 	a.settings = a.store.Load()
 	a.gpuName = winapi.PrimaryGPU()
@@ -409,8 +416,12 @@ func (a *App) displayByHandle(h winapi.HMONITOR) *display {
 // home returns where a window shows when it is on the stage.
 func (a *App) home(w catalog.Window) winapi.Rect {
 	if r, ok := a.park.Home(w.HWND); ok {
-		x, y := r.Left+w.Frame.Left-w.Rect.Left, r.Top+w.Frame.Top-w.Rect.Top
-		return winapi.Rect{Left: x, Top: y, Right: x + w.Frame.W(), Bottom: y + w.Frame.H()}
+		insetL, insetT := w.Frame.Left-w.Rect.Left, w.Frame.Top-w.Rect.Top
+		insetR, insetB := w.Rect.Right-w.Frame.Right, w.Rect.Bottom-w.Frame.Bottom
+		x, y := r.Left+insetL, r.Top+insetT
+		fw := max(r.W()-insetL-insetR, 40)
+		fh := max(r.H()-insetT-insetB, 30)
+		return winapi.Rect{Left: x, Top: y, Right: x + fw, Bottom: y + fh}
 	}
 	return w.Frame
 }
@@ -586,12 +597,20 @@ func (a *App) release(d *display) {
 func (a *App) rescueOffscreen() int {
 	n := 0
 	for _, h := range a.cat.Movable() {
-		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || winapi.IsZoomed(h) {
+		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || winapi.IsZoomed(h) || winapi.IsHung(h) {
 			continue
 		}
 		frame := winapi.FrameBounds(h)
 		if !winapi.MostlyOffscreen(frame) {
 			continue
+		}
+		if cur := winapi.WindowRect(h); !cur.Empty() {
+			if next, ok := parking.FitCentered(h, cur); ok {
+				if parking.FitWindowAsync(h, cur, next) {
+					n++
+				}
+				continue
+			}
 		}
 		if bringOnScreen(h, frame) {
 			n++
@@ -617,7 +636,7 @@ func (a *App) rescueLost(now time.Time) {
 	lost := map[winapi.HWND]time.Time{}
 	for _, w := range a.windows {
 		h := w.HWND
-		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || w.Iconic || winapi.IsZoomed(h) || winapi.OnAnyMonitor(w.Frame) {
+		if a.park.IsParked(h) || a.park.IsParked(catalog.RootOwner(h)) || w.Iconic || winapi.IsZoomed(h) || winapi.IsHung(h) || winapi.OnAnyMonitor(w.Frame) {
 			continue
 		}
 		since, ok := a.lost[h]
@@ -630,7 +649,11 @@ func (a *App) rescueLost(now time.Time) {
 			continue
 		}
 		debugf("lost %x %q off every display", h, w.Title)
-		bringOnScreen(h, w.Frame)
+		if next, ok := parking.FitCentered(h, w.Rect); ok {
+			parking.FitWindowAsync(h, w.Rect, next)
+		} else {
+			bringOnScreen(h, w.Frame)
+		}
 	}
 	a.lost = lost
 }
@@ -646,6 +669,20 @@ func bringOnScreen(h winapi.HWND, frame winapi.Rect) bool {
 	return winapi.MoveAsync(h, r.Left+to.Left-frame.Left, r.Top+to.Top-frame.Top)
 }
 
+type displaySnap struct {
+	device string
+	mon    winapi.Rect
+	dpi    uint32
+}
+
+func snapshotDisplays(mons []winapi.Monitor) []displaySnap {
+	out := make([]displaySnap, len(mons))
+	for i, m := range mons {
+		out[i] = displaySnap{device: m.Device, mon: m.Monitor, dpi: m.DPI}
+	}
+	return out
+}
+
 func (a *App) displaysChanged() {
 	if a.quitting {
 		return
@@ -654,7 +691,7 @@ func (a *App) displaysChanged() {
 	for _, o := range a.overviews() {
 		o.abort()
 	}
-	a.lastDesk = winapi.VirtualScreen()
+	a.lastMons = snapshotDisplays(winapi.Monitors())
 	a.syncDisplays()
 	a.park.ReparkVisible()
 	a.windows = a.cat.Windows()
@@ -670,7 +707,7 @@ func (a *App) recenterOverflowingOnStage() {
 	var peers []winapi.Point
 	var candidates []catalog.Window
 	for _, w := range a.windows {
-		if w.Iconic || a.park.IsParked(w.HWND) || winapi.IsZoomed(w.HWND) {
+		if w.Iconic || a.park.IsParked(w.HWND) || winapi.IsZoomed(w.HWND) || winapi.IsHung(w.HWND) {
 			continue
 		}
 		if _, over := parking.FitCentered(w.HWND, w.Rect); over {
@@ -682,7 +719,7 @@ func (a *App) recenterOverflowingOnStage() {
 	for _, w := range candidates {
 		if next, ok := parking.FitCenteredAvoiding(w.HWND, w.Rect, peers); ok {
 			debugf("recenter overflowing %x %q from %v to %v", w.HWND, w.Title, w.Rect, next)
-			winapi.MoveAsync(w.HWND, next.Left, next.Top)
+			parking.FitWindowAsync(w.HWND, w.Rect, next)
 			peers = append(peers, winapi.Point{X: next.Left, Y: next.Top})
 		}
 	}
@@ -780,13 +817,14 @@ func (a *App) refresh() {
 		return
 	}
 	deskChanged := false
-	if desk := winapi.VirtualScreen(); !desk.Empty() {
-		if !a.lastDesk.Empty() && desk != a.lastDesk {
+	if curMons := snapshotDisplays(winapi.Monitors()); len(curMons) > 0 {
+		if len(a.lastMons) > 0 && !slices.Equal(curMons, a.lastMons) {
 			deskChanged = true
-			a.lastDesk = desk
+			a.lastMons = curMons
+			a.syncDisplays()
 			a.park.ReparkVisible()
-		} else if a.lastDesk.Empty() {
-			a.lastDesk = desk
+		} else if len(a.lastMons) == 0 {
+			a.lastMons = curMons
 		}
 	}
 	a.reparkEscaped()
@@ -820,8 +858,19 @@ func (a *App) refresh() {
 			rekeyed[old] = w.App
 		}
 		a.prevApp[w.HWND] = w.App
-		if !w.Iconic {
+		if w.Iconic {
+			if a.wasIconic == nil {
+				a.wasIconic = map[winapi.HWND]bool{}
+			}
+			a.wasIconic[w.HWND] = true
+		} else {
 			delete(a.warmed, w.HWND)
+			if a.wasIconic[w.HWND] {
+				delete(a.wasIconic, w.HWND)
+				if !a.userDragged[w.HWND] {
+					a.seen[w.HWND] = now
+				}
+			}
 		}
 	}
 	if len(rekeyed) > 0 {
@@ -845,6 +894,8 @@ func (a *App) refresh() {
 			delete(a.seen, h)
 			delete(a.prevApp, h)
 			delete(a.warmed, h)
+			delete(a.wasIconic, h)
+			delete(a.userDragged, h)
 		}
 	}
 	if len(a.flashing) > 0 {
@@ -856,7 +907,7 @@ func (a *App) refresh() {
 			}
 		}
 	}
-	a.trackAndFixDrift(prevSeen)
+	a.trackAndFixDrift(prevSeen, now)
 	a.media.forget(alive)
 	a.media.pruneIcons(a.windows)
 	a.media.evictIdleFlights(now)
@@ -1206,19 +1257,46 @@ func (a *App) reparkEscaped() {
 	}
 }
 
-// covered reports whether a window on the stage overlaps a floating strip's cards.
+// coversStripBand reports whether a window frame overlaps the strip's cover
+// band. In Fixed mode, zoomed (maximized) windows are ignored because Windows
+// already bounds them outside the reserved AppBar work area.
+func coversStripBand(frame, band winapi.Rect, fixed, zoomed bool) bool {
+	if fixed && zoomed {
+		return false
+	}
+	return frame.Intersects(band)
+}
+
+// covered reports whether a visible window overlaps an auto-hiding strip's cards.
 func (a *App) covered(d *display) bool {
-	if d.strip == nil || a.settings.Mode != settings.Floating {
+	if d.strip == nil || !a.settings.TracksCovered() {
 		return false
 	}
 	band := d.strip.cardBand()
 	if band.Empty() {
 		return false
 	}
-	for _, g := range d.onStage {
+	fixed := a.settings.Mode == settings.Fixed
+	coversGroup := func(g *group) bool {
 		for _, w := range g.windows {
-			if !a.hidden(w) && winapi.IsWindow(w.HWND) && !winapi.IsIconic(w.HWND) && winapi.FrameBounds(w.HWND).Intersects(band) {
+			if !a.hidden(w) && winapi.IsWindow(w.HWND) && !winapi.IsIconic(w.HWND) &&
+				coversStripBand(winapi.FrameBounds(w.HWND), band, fixed, winapi.IsZoomed(w.HWND)) {
 				return true
+			}
+		}
+		return false
+	}
+	for _, g := range d.onStage {
+		if coversGroup(g) {
+			return true
+		}
+	}
+	if !a.settings.HideInactive {
+		for _, s := range d.sets {
+			for _, g := range s.apps {
+				if coversGroup(g) {
+					return true
+				}
 			}
 		}
 	}

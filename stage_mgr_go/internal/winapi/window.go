@@ -43,6 +43,7 @@ const (
 	gwlExStyle  = -20
 
 	WsDisabled      = 0x08000000
+	WsThickFrame    = 0x00040000
 	WsExTopmost     = 0x00000008
 	WsExTransparent = 0x00000020
 	WsExToolWindow  = 0x00000080
@@ -293,6 +294,12 @@ func Move(h HWND, x, y int32) bool {
 // does not look at the window right after.
 func MoveAsync(h HWND, x, y int32) bool {
 	return SetWindowPos(h, 0, x, y, 0, 0, SwpNoSize|SwpNoZOrder|SwpNoActivate|SwpAsyncWindowPos)
+}
+
+// MoveResizeAsync moves and resizes a window asynchronously without changing its
+// z-order or activation.
+func MoveResizeAsync(h HWND, x, y, w, ht int32) bool {
+	return SetWindowPos(h, 0, x, y, w, ht, SwpNoZOrder|SwpNoActivate|SwpAsyncWindowPos)
 }
 
 func ShowNoActivate(h HWND)     { procShowWindowAsync.Call(uintptr(h), swShowNoActivate) }

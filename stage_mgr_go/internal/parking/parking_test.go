@@ -296,3 +296,60 @@ func TestHideRestoreAndRecoverLayered(t *testing.T) {
 		t.Fatalf("RecoverLayered left exstyle %#x, want %#x", ex, origEx)
 	}
 }
+
+func TestOversizedWindowClampedToWorkArea(t *testing.T) {
+	// Simulate transitioning a large window from a high-res/175% super-screen
+	// back onto a smaller 1680x1050 125% laptop monitor.
+	mon := winapi.Monitor{
+		Monitor: winapi.Rect{Left: 0, Top: 0, Right: 1680, Bottom: 1050},
+		Work:    winapi.Rect{Left: 155, Top: 0, Right: 1680, Bottom: 990},
+		DPI:     120,
+		Primary: true,
+	}
+	oversized := winapi.Rect{Left: 576, Top: 79, Right: 576 + 1841, Bottom: 79 + 1323}
+	got := onDesktopIn([]winapi.Monitor{mon}[0].Work, nil, 0)
+	_ = got
+	fitted := onDesktopIn(oversized, []winapi.Monitor{mon}, 0x5555)
+	if fitted.W() > mon.Work.W() || fitted.H() > mon.Work.H() {
+		t.Fatalf("oversized window %+v not clamped within work size (%dx%d)", fitted, mon.Work.W(), mon.Work.H())
+	}
+	if fitted.Left < mon.Work.Left || fitted.Right > mon.Work.Right || fitted.Top < mon.Work.Top || fitted.Bottom > mon.Work.Bottom {
+		t.Fatalf("oversized window %+v outside work area %+v", fitted, mon.Work)
+	}
+	// Exact borderless fullscreen window matching mon.Monitor must remain untouched.
+	if fs := onDesktopIn(mon.Monitor, []winapi.Monitor{mon}, 0x7777); fs != mon.Monitor {
+		t.Fatalf("borderless fullscreen window moved to %+v, want %+v", fs, mon.Monitor)
+	}
+}
+
+func TestNearSpot(t *testing.T) {
+	spot := winapi.Point{X: 1840, Y: 1}
+	if !nearSpot(winapi.Rect{Left: 1852, Top: -10, Right: 2500, Bottom: 900}, spot, 120) {
+		t.Fatal("small DPI nudge near spot should be recognized")
+	}
+	if nearSpot(winapi.Rect{Left: 600, Top: 80, Right: 1400, Bottom: 800}, spot, 120) {
+		t.Fatal("window far from spot should not match nearSpot")
+	}
+}
+
+func TestAsyncJournalFlushCoalesces(t *testing.T) {
+	s := New(t.TempDir())
+	for i := 1; i <= 8; i++ {
+		s.parked[winapi.HWND(i)] = parked{
+			Home: winapi.Rect{Left: int32(i * 10), Top: 20, Right: int32(i*10 + 100), Bottom: 120},
+			Spot: winapi.Point{X: 3000, Y: 20},
+		}
+		s.save()
+	}
+	s.Flush()
+	got, err := readJournal(s.journal)
+	if err != nil || len(got) != 8 {
+		t.Fatalf("flushed journal len=%d err=%v, want 8 entries", len(got), err)
+	}
+	clear(s.parked)
+	s.save()
+	s.Flush()
+	if _, err := os.Stat(s.journal); !os.IsNotExist(err) {
+		t.Fatalf("journal should be removed after empty flush: %v", err)
+	}
+}

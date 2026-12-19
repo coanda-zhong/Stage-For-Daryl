@@ -63,7 +63,7 @@ func (d *dib) free() {
 // one that drew nothing. The window's own thread draws the picture, so a
 // hung window can hold the call up: call it off the main thread.
 func Capture(h HWND, maxHeight int) *image.RGBA {
-	if !IsWindow(h) || IsIconic(h) || maxHeight <= 0 {
+	if !IsWindow(h) || IsIconic(h) || IsHung(h) || maxHeight <= 0 {
 		return nil
 	}
 	bounds := WindowRect(h)
@@ -326,6 +326,9 @@ func ExtractIconResource(res string, size int) *image.NRGBA {
 // only when the window overrides its window class default icon (as multi-profile
 // and fingerprint browsers do when badging taskbar icons), or 0 otherwise.
 func CustomWindowIconHandle(h HWND) uintptr {
+	if IsHung(h) {
+		return 0
+	}
 	const (
 		wmGetIcon   = 0x007F
 		iconSmall   = 0
@@ -338,7 +341,10 @@ func CustomWindowIconHandle(h HWND) uintptr {
 	clsSm, _, _ := procGetClassLongPtrW.Call(uintptr(h), int32ToUintptr(gclpHIconSm))
 	for _, kind := range []uintptr{iconBig, iconSmall2, iconSmall} {
 		var hicon uintptr
-		procSendMessageTimeoutW.Call(uintptr(h), wmGetIcon, kind, 0, smtoAbortIfHung, 50, uintptr(unsafe.Pointer(&hicon)))
+		ok, _, _ := procSendMessageTimeoutW.Call(uintptr(h), wmGetIcon, kind, 0, smtoAbortIfHung, 35, uintptr(unsafe.Pointer(&hicon)))
+		if ok == 0 {
+			break
+		}
 		if hicon != 0 && hicon != clsBig && hicon != clsSm {
 			return hicon
 		}
@@ -361,10 +367,12 @@ func WindowIcon(h HWND) *image.NRGBA {
 	const wmGetIcon, iconBig, iconSmall2 = 0x007F, 1, 2
 	const gclpHIcon = -14
 	var hicon uintptr
-	for _, kind := range []uintptr{iconBig, iconSmall2} {
-		procSendMessageTimeoutW.Call(uintptr(h), wmGetIcon, kind, 0, smtoAbortIfHung, 100, uintptr(unsafe.Pointer(&hicon)))
-		if hicon != 0 {
-			break
+	if !IsHung(h) {
+		for _, kind := range []uintptr{iconBig, iconSmall2} {
+			ok, _, _ := procSendMessageTimeoutW.Call(uintptr(h), wmGetIcon, kind, 0, smtoAbortIfHung, 50, uintptr(unsafe.Pointer(&hicon)))
+			if ok == 0 || hicon != 0 {
+				break
+			}
 		}
 	}
 	if hicon == 0 {

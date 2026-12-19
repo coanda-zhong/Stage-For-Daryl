@@ -8,6 +8,13 @@ import (
 	"unsafe"
 )
 
+// PrioritizeShutdown places this process at the top of the user-application
+// shutdown notification range (0x3FF, above the default 0x280) so Windows
+// delivers WM_ENDSESSION here before normal apps save their exit bounds.
+func PrioritizeShutdown() {
+	procSetProcessShutdownParameters.Call(0x3FF, 0)
+}
+
 // ProcessPath returns the executable of a process, or "" when the process
 // cannot be opened, as protected ones cannot.
 func ProcessPath(pid uint32) string {

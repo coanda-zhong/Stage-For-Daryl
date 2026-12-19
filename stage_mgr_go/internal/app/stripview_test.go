@@ -508,3 +508,132 @@ func TestDynamicCardHitRect(t *testing.T) {
 		t.Fatalf("compact footerHit %+v spilled past reserveW %v", s.footerHit, reserveW)
 	}
 }
+
+func TestStripWantShown(t *testing.T) {
+	s, _, _ := testStrip(t)
+	now := time.Unix(1000, 0)
+
+	// Fixed without FixedAutoHide stays shown even when covered.
+	s.a.settings.Mode = settings.Fixed
+	s.a.settings.FixedAutoHide = false
+	s.d.covered = true
+	if !s.wantShown(now) {
+		t.Fatal("Fixed without FixedAutoHide should always stay shown")
+	}
+
+	// Fixed with FixedAutoHide shows when uncovered (even with 0 waiting cards)
+	// and hides when covered unless revealed via edge, holdUntil, or dragging.
+	s.a.settings.FixedAutoHide = true
+	s.d.covered = false
+	savedSets := s.d.sets
+	s.d.sets = nil
+	if !s.wantShown(now) {
+		t.Fatal("FixedAutoHide uncovered strip should show even with 0 waiting cards")
+	}
+	s.d.sets = savedSets
+	s.d.covered = true
+	if s.wantShown(now) {
+		t.Fatal("FixedAutoHide covered strip should hide when idle")
+	}
+	s.lastInside = now.Add(-100 * time.Millisecond)
+	if !s.wantShown(now) {
+		t.Fatal("FixedAutoHide strip should reveal while pointer is at edge/inside")
+	}
+	s.lastInside = time.Time{}
+	s.holdUntil = now.Add(time.Second)
+	if !s.wantShown(now) {
+		t.Fatal("FixedAutoHide strip should reveal during holdUntil")
+	}
+	s.holdUntil = time.Time{}
+	s.dragging = true
+	if !s.wantShown(now) {
+		t.Fatal("FixedAutoHide strip should reveal while dragging")
+	}
+	s.dragging = false
+
+	// Floating without FloatingAutoHide shows when uncovered + waiting > 0 + ready.
+	s.a.settings.Mode = settings.Floating
+	s.a.settings.FloatingAutoHide = false
+	s.d.covered = false
+	if !s.wantShown(now) {
+		t.Fatal("Floating without FloatingAutoHide should show when uncovered with waiting cards")
+	}
+	s.d.covered = true
+	if s.wantShown(now) {
+		t.Fatal("Floating without FloatingAutoHide should hide when covered")
+	}
+	s.d.covered = false
+	s.d.sets = nil
+	if s.wantShown(now) {
+		t.Fatal("Floating without FloatingAutoHide should hide with 0 waiting cards")
+	}
+	s.d.sets = savedSets
+
+	// Floating with FloatingAutoHide stays hidden even when uncovered and ready,
+	// revealing only on edge hover / holdUntil / dragging.
+	s.a.settings.FloatingAutoHide = true
+	if s.wantShown(now) {
+		t.Fatal("FloatingAutoHide should stay hidden when idle/uncovered")
+	}
+	s.lastInside = now.Add(-100 * time.Millisecond)
+	if !s.wantShown(now) {
+		t.Fatal("FloatingAutoHide should reveal on edge/inside")
+	}
+	s.lastInside = time.Time{}
+	s.holdUntil = now.Add(time.Second)
+	if !s.wantShown(now) {
+		t.Fatal("FloatingAutoHide should reveal during holdUntil")
+	}
+	s.holdUntil = time.Time{}
+	s.dragging = true
+	if !s.wantShown(now) {
+		t.Fatal("FloatingAutoHide should reveal while dragging")
+	}
+}
+
+func TestFixedCoverBandAndCoversStripBand(t *testing.T) {
+	s, _, _ := testStrip(t)
+	s.a.settings.Mode = settings.Fixed
+	s.reserveRect = winapi.Rect{Left: 0, Top: 0, Right: 124, Bottom: 900}
+
+	// Left-side Fixed strip trims 4px off the stage-facing right edge of reserveRect.
+	band := s.cardBand()
+	if band.Left != 0 || band.Right != 120 {
+		t.Fatalf("left fixed cardBand = %+v, want Left=0 Right=120", band)
+	}
+
+	// Right-side Fixed strip trims 4px off the stage-facing left edge.
+	s.placed = true
+	s.rect = winapi.Rect{Left: 1800, Top: 0, Right: 2000, Bottom: 900}
+	s.reserveRect = winapi.Rect{Left: 1876, Top: 0, Right: 2000, Bottom: 900}
+	bandR := s.cardBand()
+	if bandR.Left != 1880 || bandR.Right != 2000 {
+		t.Fatalf("right fixed cardBand = %+v, want Left=1880 Right=2000", bandR)
+	}
+
+	// Empty card list in Fixed mode still returns a band over reserveRect so empty strips dodge dragged windows.
+	s.placed = false
+	s.rect = winapi.Rect{Left: 0, Top: 0, Right: 200, Bottom: 900}
+	s.reserveRect = winapi.Rect{Left: 0, Top: 0, Right: 124, Bottom: 900}
+	s.d.layout.cards = nil
+	emptyBand := s.cardBand()
+	if emptyBand != (winapi.Rect{Left: 0, Top: 0, Right: 120, Bottom: 900}) {
+		t.Fatalf("empty fixed cardBand = %+v, want {0 0 120 900}", emptyBand)
+	}
+
+	// coversStripBand behavior: zoomed windows ignored in Fixed mode, respected in Floating mode.
+	snappedOrEdge := winapi.Rect{Left: 121, Top: 100, Right: 900, Bottom: 800}
+	if coversStripBand(snappedOrEdge, band, true, false) {
+		t.Fatal("window flush/1px outside reserveRect should not cover Fixed strip")
+	}
+	overlapping := winapi.Rect{Left: 80, Top: 200, Right: 900, Bottom: 800}
+	if !coversStripBand(overlapping, band, true, false) {
+		t.Fatal("non-zoomed overlapping window should cover Fixed strip")
+	}
+	if coversStripBand(overlapping, band, true, true) {
+		t.Fatal("zoomed window should be ignored in Fixed mode")
+	}
+	if !coversStripBand(overlapping, band, false, true) {
+		t.Fatal("zoomed overlapping window should cover Floating strip")
+	}
+}

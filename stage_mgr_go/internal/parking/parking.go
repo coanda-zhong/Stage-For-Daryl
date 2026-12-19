@@ -79,6 +79,15 @@ type Service struct {
 	closed bool
 	// Logf, when set, is told where windows go, for debug runs.
 	Logf func(format string, args ...any)
+
+	// saveMu serializes and coalesces disk journal writes (FlushFileBuffers)
+	// off the UI main thread so slow disk flushes never stall Stage Manager
+	// or trip the 5-second main-thread hang watchdog.
+	saveMu         sync.Mutex
+	pendingEntries []entry
+	pendingDirty   bool
+	writerRunning  bool
+	flushCh        chan struct{}
 }
 
 func (s *Service) logf(format string, args ...any) {
@@ -109,7 +118,28 @@ func New(dir string) *Service {
 // Call it before RestoreAll as Stage Manager quits: a switch whose callback
 // was already queued on the main thread could otherwise park a window
 // after everything went home, with nobody left to bring it back.
-func (s *Service) Close() { s.closed = true }
+func (s *Service) Close() {
+	s.closed = true
+	s.Flush()
+}
+
+// Flush blocks until any queued background journal write or removal finishes.
+func (s *Service) Flush() {
+	for {
+		s.saveMu.Lock()
+		if !s.writerRunning && !s.pendingDirty {
+			s.saveMu.Unlock()
+			return
+		}
+		ch := s.flushCh
+		if ch == nil {
+			ch = make(chan struct{})
+			s.flushCh = ch
+		}
+		s.saveMu.Unlock()
+		<-ch
+	}
+}
 
 // IsParked reports whether a window is parked.
 func (s *Service) IsParked(h winapi.HWND) bool { _, ok := s.parked[h]; return ok }
@@ -173,6 +203,15 @@ func FitCenteredAvoiding(h winapi.HWND, r winapi.Rect, peers []winapi.Point) (wi
 	}
 	next := onDesktopInAvoiding(r, winapi.Monitors(), uintptr(h), peers)
 	return next, next != r
+}
+
+// FitWindowAsync moves window h to target and shrinks it to target dimensions
+// when target is smaller than cur and h is a resizable thick-frame window.
+func FitWindowAsync(h winapi.HWND, cur, target winapi.Rect) bool {
+	if (target.W() < cur.W() || target.H() < cur.H()) && winapi.Style(h)&winapi.WsThickFrame != 0 {
+		return winapi.MoveResizeAsync(h, target.Left, target.Top, target.W(), target.H())
+	}
+	return winapi.MoveAsync(h, target.Left, target.Top)
 }
 
 // Park moves a window, and the dialogs it owns, off the desktop.
@@ -256,13 +295,24 @@ func (s *Service) unparkAvoiding(h winapi.HWND, extraPeers []winapi.Point) (wina
 	if !ok {
 		return winapi.Point{}, false
 	}
-	homes := s.homesAvoiding(h, extraPeers)
+	resolved := s.resolveHome(h, root.Home, extraPeers)
+	homes := s.homesForResolved(h, root, resolved)
+	resize := false
+	if !winapi.IsIconic(h) && !winapi.IsZoomed(h) && winapi.Style(h)&winapi.WsThickFrame != 0 {
+		if cur := winapi.WindowRect(h); !cur.Empty() && (resolved.W() < cur.W() || resolved.H() < cur.H()) {
+			resize = true
+		}
+	}
 	for w, p := range homes {
 		if orig, ok := s.parked[w]; ok && orig.Hidden {
 			s.unhideStubborn(w, &orig)
 		}
 		delete(s.parked, w)
-		s.sendHome(w, p)
+		if w == h && resize {
+			s.sendHomeRect(w, resolved)
+		} else {
+			s.sendHome(w, p)
+		}
 	}
 	// A dialog opened while its owner was parked was placed next to the
 	// parked window: bring it along by the same distance.
@@ -300,7 +350,10 @@ func (s *Service) homesAvoiding(h winapi.HWND, extraPeers []winapi.Point) map[wi
 	if !ok {
 		return nil
 	}
-	home := s.resolveHome(h, root.Home, extraPeers)
+	return s.homesForResolved(h, root, s.resolveHome(h, root.Home, extraPeers))
+}
+
+func (s *Service) homesForResolved(h winapi.HWND, root parked, home winapi.Rect) map[winapi.HWND]winapi.Point {
 	dx, dy := home.Left-root.Home.Left, home.Top-root.Home.Top
 	out := map[winapi.HWND]winapi.Point{}
 	for w, p := range s.group(h) {
@@ -388,6 +441,16 @@ func (s *Service) sendHome(h winapi.HWND, p winapi.Point) {
 	s.logf("home %x %q from %v to %v", h, winapi.Title(h), at(h), p)
 	if !place(h, p) {
 		s.logf("home %x %q: the move was refused, Chase sends it again", h, winapi.Title(h))
+	}
+	s.homing[h] = homing{to: p, at: time.Now()}
+}
+
+func (s *Service) sendHomeRect(h winapi.HWND, r winapi.Rect) {
+	p := winapi.Point{X: r.Left, Y: r.Top}
+	s.logf("home %x %q resized from %v to %v", h, winapi.Title(h), at(h), r)
+	flags := uint32(homeFlags &^ (winapi.SwpNoSize | winapi.SwpNoRedraw))
+	if !winapi.SetWindowPos(h, 0, r.Left, r.Top, r.W(), r.H(), flags) {
+		s.logf("home %x %q: the sized move was refused, Chase sends it again", h, winapi.Title(h))
 	}
 	s.homing[h] = homing{to: p, at: time.Now()}
 }
@@ -631,6 +694,7 @@ func (s *Service) RestoreAll() {
 	s.parked = map[winapi.HWND]parked{}
 	clear(s.lifted)
 	s.save()
+	s.Flush()
 }
 
 // ReparkVisible moves any parked window (and its parked dialogs) whose parking
@@ -654,7 +718,7 @@ func (s *Service) ReparkVisible() int {
 			changed = true
 			continue
 		}
-		if winapi.IsIconic(h) {
+		if winapi.IsIconic(h) || winapi.IsHung(h) {
 			continue
 		}
 		r := winapi.WindowRect(h)
@@ -675,7 +739,7 @@ func (s *Service) ReparkVisible() int {
 		moved++
 		changed = true
 		for w, q := range s.group(h) {
-			if w == h || s.lifted[w] || !winapi.IsWindow(w) || winapi.IsIconic(w) {
+			if w == h || s.lifted[w] || !winapi.IsWindow(w) || winapi.IsIconic(w) || winapi.IsHung(w) {
 				continue
 			}
 			ds := winapi.Point{X: q.Spot.X + dx, Y: q.Spot.Y + dy}
@@ -692,7 +756,7 @@ func (s *Service) ReparkVisible() int {
 	}
 	// Catch any remaining orphan parked dialog whose spot fell onto a display.
 	for h, p := range s.parked {
-		if p.Owner == 0 || s.lifted[h] || !winapi.IsWindow(h) || winapi.IsIconic(h) {
+		if p.Owner == 0 || s.lifted[h] || !winapi.IsWindow(h) || winapi.IsIconic(h) || winapi.IsHung(h) {
 			continue
 		}
 		r := winapi.WindowRect(h)
@@ -714,6 +778,20 @@ func (s *Service) ReparkVisible() int {
 	return moved
 }
 
+// nearSpot reports whether r's top-left corner lies within tol pixels of spot
+// (handling small WM_DPICHANGED adjustments near a parking spot).
+func nearSpot(r winapi.Rect, spot winapi.Point, tol int32) bool {
+	dx := r.Left - spot.X
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := r.Top - spot.Y
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx <= tol && dy <= tol
+}
+
 // CollectEscaped forgets windows that closed and returns the parked
 // windows something else moved back onto the desktop, as Windows does when
 // it re-maximizes windows after the work area changes.
@@ -732,10 +810,25 @@ func (s *Service) CollectEscaped() []winapi.HWND {
 		if s.lifted[h] {
 			continue
 		}
-		if winapi.IsIconic(h) {
+		if winapi.IsIconic(h) || winapi.IsHung(h) {
 			continue
 		}
 		r := winapi.WindowRect(h)
+		// If display expansion (e.g. remote super-screen) covered p.Spot and
+		// WM_DPICHANGED nudged r slightly around p.Spot, re-park off the new
+		// desktop while preserving p.Home rather than dropping or misclassifying it.
+		spotRect := winapi.Rect{Left: p.Spot.X, Top: p.Spot.Y, Right: p.Spot.X + max(r.W(), 1), Bottom: p.Spot.Y + max(r.H(), 1)}
+		if !p.Clamped && nearSpot(r, p.Spot, 120) && winapi.OnAnyMonitor(spotRect) && desk.Intersects(r) && winapi.OnAnyMonitor(r) {
+			spot := spotFor(p.Home)
+			if move(h, spot) {
+				s.logf("repark %x %q after display expansion from %v (spot %v) to %v", h, winapi.Title(h), r, p.Spot, spot)
+				p.Spot = spot
+				p.At = time.Now()
+				s.parked[h] = p
+				changed = true
+			}
+			continue
+		}
 		// If a newly parked window already processed SetWindowPos and clamped
 		// itself onto the monitor edge (e.g. QQ Music stopping 100px inside
 		// the right edge), hide it immediately without waiting for settle.
@@ -859,6 +952,7 @@ func asideName(path string) string {
 // them until they get there as Unpark does. A journal that cannot be read
 // is kept aside rather than deleted: it is all that knows those homes.
 func (s *Service) Recover() {
+	s.Flush()
 	entries, err := readJournal(s.journal)
 	if errors.Is(err, fs.ErrNotExist) {
 		return
@@ -997,6 +1091,9 @@ func pointOnAny(x, y int32, mons []winapi.Monitor) bool {
 // invisible resize shadow borders) clips past the connected monitors or the
 // top/bottom of its monitor's work area.
 func overflowsMonitors(r winapi.Rect, mon winapi.Monitor, mons []winapi.Monitor) bool {
+	if r == mon.Monitor {
+		return false
+	}
 	scale := max(mon.Scale(), 1.0)
 	margin := int32(16 * scale)
 	topPad := int32(8 * scale)
@@ -1027,6 +1124,9 @@ func overflowsMonitors(r winapi.Rect, mon winapi.Monitor, mons []winapi.Monitor)
 	if vis.Bottom > work.Bottom && r.H() <= work.H() {
 		return true
 	}
+	if !work.Empty() && (r.W() > work.W()+2*mx || r.H() > work.H()+2*my) {
+		return true
+	}
 	return false
 }
 
@@ -1049,15 +1149,20 @@ func centerNearMonitorAvoiding(r winapi.Rect, mon winapi.Monitor, seed uintptr, 
 	scale := max(mon.Scale(), 1.0)
 	cx := mon.Monitor.Left + mon.Monitor.W()/2
 	cy := mon.Monitor.Top + mon.Monitor.H()/2
-	maxX := work.Right - r.W()
-	maxY := work.Bottom - r.H()
+	fitW, fitH := r.W(), r.H()
+	if work.W() > 0 && work.H() > 0 {
+		fitW = min(fitW, work.W())
+		fitH = min(fitH, work.H())
+	}
+	maxX := work.Right - fitW
+	maxY := work.Bottom - fitH
 	clamp := func(x, y int32) (int32, int32) {
-		if r.W() >= work.W() {
+		if fitW >= work.W() {
 			x = work.Left
 		} else {
 			x = max(work.Left, min(x, maxX))
 		}
-		if r.H() >= work.H() {
+		if fitH >= work.H() {
 			y = work.Top
 		} else {
 			y = max(work.Top, min(y, maxY))
@@ -1075,9 +1180,9 @@ func centerNearMonitorAvoiding(r winapi.Rect, mon winapi.Monitor, seed uintptr, 
 		jx = int32(float64(int64(h%uint64(2*spreadX+1))-spreadX) * scale)
 		jy = int32(float64(int64((h>>16)%uint64(2*spreadY+1))-spreadY) * scale)
 	}
-	bx, by := clamp(cx-r.W()/2+jx, cy-r.H()/2+jy)
+	bx, by := clamp(cx-fitW/2+jx, cy-fitH/2+jy)
 	if len(peers) == 0 {
-		return winapi.Rect{Left: bx, Top: by, Right: bx + r.W(), Bottom: by + r.H()}
+		return winapi.Rect{Left: bx, Top: by, Right: bx + fitW, Bottom: by + fitH}
 	}
 	deadX := int32(76 * scale)
 	deadY := int32(48 * scale)
@@ -1162,7 +1267,7 @@ func centerNearMonitorAvoiding(r winapi.Rect, mon winapi.Monitor, seed uintptr, 
 	if bestClear {
 		x, y = bestClearX, bestClearY
 	}
-	return winapi.Rect{Left: x, Top: y, Right: x + r.W(), Bottom: y + r.H()}
+	return winapi.Rect{Left: x, Top: y, Right: x + fitW, Bottom: y + fitH}
 }
 
 // parkOne moves a window to the spot place picks for it from where it is,
@@ -1229,21 +1334,53 @@ func land(h winapi.HWND, p winapi.Point) bool {
 	return winapi.SetWindowPos(h, 0, p.X, p.Y, 0, 0, homeFlags)
 }
 
-// save writes the journal. Parking still works without it, only recovery
-// is lost, so a failure is logged rather than returned.
+// save snapshots the parked windows and queues an atomic journal flush on a
+// serialized background goroutine so disk FlushFileBuffers stalls never block
+// the main UI thread.
 func (s *Service) save() {
-	if len(s.parked) == 0 {
-		if err := os.Remove(s.journal); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			log.Println("stagebar: removing the journal of parked windows:", err)
+	var entries []entry
+	if len(s.parked) > 0 {
+		entries = make([]entry, 0, len(s.parked))
+		for h, p := range s.parked {
+			entries = append(entries, entry{uint64(h), p.Home.Left, p.Home.Top, p.Spot.X, p.Spot.Y})
 		}
-		return
 	}
-	entries := make([]entry, 0, len(s.parked))
-	for h, p := range s.parked {
-		entries = append(entries, entry{uint64(h), p.Home.Left, p.Home.Top, p.Spot.X, p.Spot.Y})
+	s.saveMu.Lock()
+	s.pendingEntries = entries
+	s.pendingDirty = true
+	if !s.writerRunning {
+		s.writerRunning = true
+		go s.runJournalWriter()
 	}
-	if err := writeJournal(s.journal, entries); err != nil {
-		log.Println("stagebar: writing the journal of parked windows:", err)
+	s.saveMu.Unlock()
+}
+
+func (s *Service) runJournalWriter() {
+	for {
+		s.saveMu.Lock()
+		if !s.pendingDirty {
+			s.writerRunning = false
+			if s.flushCh != nil {
+				close(s.flushCh)
+				s.flushCh = nil
+			}
+			s.saveMu.Unlock()
+			return
+		}
+		entries := s.pendingEntries
+		s.pendingEntries = nil
+		s.pendingDirty = false
+		s.saveMu.Unlock()
+
+		if len(entries) == 0 {
+			if err := os.Remove(s.journal); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				log.Println("stagebar: removing the journal of parked windows:", err)
+			}
+			continue
+		}
+		if err := writeJournal(s.journal, entries); err != nil {
+			log.Println("stagebar: writing the journal of parked windows:", err)
+		}
 	}
 }
 

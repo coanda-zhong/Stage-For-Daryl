@@ -447,3 +447,42 @@ func TestKeepExplorerOnOpen(t *testing.T) {
 		t.Fatal("KeepExplorerOnOpen=false did not persist across Save/Load")
 	}
 }
+
+func TestStripAutoHideSettings(t *testing.T) {
+	def := Default()
+	if def.FixedAutoHide || def.FloatingAutoHide {
+		t.Fatalf("auto-hide defaults should be false, got fixed=%v floating=%v", def.FixedAutoHide, def.FloatingAutoHide)
+	}
+	cases := []struct {
+		mode      Mode
+		fixedAH   bool
+		floatAH   bool
+		wantAuto  bool
+		wantTrack bool
+	}{
+		{Fixed, false, false, false, false},
+		{Fixed, true, false, true, true},
+		{Floating, false, false, true, true},
+		{Floating, false, true, true, false},
+	}
+	for _, tc := range cases {
+		s := Settings{Mode: tc.mode, FixedAutoHide: tc.fixedAH, FloatingAutoHide: tc.floatAH}
+		if got := s.StripAutoHides(); got != tc.wantAuto {
+			t.Errorf("%+v StripAutoHides = %v, want %v", tc, got, tc.wantAuto)
+		}
+		if got := s.TracksCovered(); got != tc.wantTrack {
+			t.Errorf("%+v TracksCovered = %v, want %v", tc, got, tc.wantTrack)
+		}
+	}
+	st := NewStore(t.TempDir())
+	s := Default()
+	s.FixedAutoHide = true
+	s.FloatingAutoHide = true
+	if err := st.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	got := st.Load()
+	if !got.FixedAutoHide || !got.FloatingAutoHide {
+		t.Fatalf("auto-hide flags did not persist: fixed=%v floating=%v", got.FixedAutoHide, got.FloatingAutoHide)
+	}
+}

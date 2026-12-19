@@ -617,6 +617,19 @@ func (sw *settingsWindow) stripPane(c *ui.Context, f form, tr *i18n.Strings) {
 				sw.apply()
 			}
 		}, option{tr.Fixed, tr.FixedDesc, sw.mode == 0}, option{tr.Floating, tr.FloatingDesc, sw.mode == 1})
+		if sw.s.Mode == settings.Fixed {
+			f.child(c, true, tr.FixedAutoHide, tr.FixedAutoHideDesc, func(f form) {
+				if ui.Switch(c, &sw.s.FixedAutoHide).Changed() {
+					sw.apply()
+				}
+			})
+		} else {
+			f.child(c, true, tr.FloatingAutoHide, tr.FloatingAutoHideDesc, func(f form) {
+				if ui.Switch(c, &sw.s.FloatingAutoHide).Changed() {
+					sw.apply()
+				}
+			})
+		}
 		f.row(c, tr.Width, "", func() {
 			if f.slider(c, tr, &sw.s.Width, settings.MinWidth, settings.MaxWidth, 0, def.Width, px) {
 				// Rounded now, as it is applied only once it rests.

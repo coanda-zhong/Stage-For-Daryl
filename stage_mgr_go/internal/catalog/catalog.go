@@ -77,6 +77,9 @@ var excludedClasses = map[string]bool{
 	// The Start menu, search and the notification center of Windows 11.
 	"Windows.UI.Composition.DesktopWindowContentBridge": true,
 	"XamlExplorerHostIslandWindow":                      true,
+	// DWM proxy window ("<App> (Not Responding)") created for hung apps;
+	// listing it creates a duplicate card alongside the real window.
+	"Ghost": true,
 }
 
 // IsDesktop reports whether a window is the wallpaper.
@@ -366,10 +369,18 @@ func (c *Catalog) propsOf(h winapi.HWND, class string) windowProps {
 	if !ok {
 		wp.firstSeen = now
 	}
-	hasIdentity := wp.props.AppID != "" || wp.props.IconRes != "" || wp.customIcon != 0
-	// Poll eagerly while a brand-new window (<3s old) has not yet published
-	// its taskbar properties; otherwise refresh every 3s to stay lightweight.
-	refresh := !ok || (!hasIdentity && now.Sub(wp.firstSeen) < 3*time.Second) || now.Sub(wp.checkedAt) >= 3*time.Second
+	if winapi.IsHung(h) {
+		return wp
+	}
+	age := now.Sub(wp.firstSeen)
+	wantIcon := wp.props.IconRes == "" && (isBrowserWindowClass(class) || wp.props.AppID != "")
+	incomplete := wp.props.AppID == "" || (wantIcon && wp.customIcon == 0)
+	// Poll at most every 500ms during a brand-new window's first 5s while it
+	// finishes publishing its taskbar AppID / profile badge icon; once settled,
+	// cache for 60s so steady-state refreshes never stall the main thread with
+	// repeated COM + WM_GETICON round-trips across every open window.
+	refresh := !ok || (incomplete && age < 5*time.Second && now.Sub(wp.checkedAt) >= 500*time.Millisecond) ||
+		now.Sub(wp.checkedAt) >= 60*time.Second
 	if refresh {
 		wp.props = winapi.WindowAppPropsOf(h)
 		if wp.props.IconRes == "" && (isBrowserWindowClass(class) || wp.props.AppID != "") {

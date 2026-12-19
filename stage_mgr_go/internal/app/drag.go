@@ -32,6 +32,10 @@ func (a *App) startDrag(h winapi.HWND) {
 	if a.drag != nil && a.drag.dwell != nil {
 		a.drag.dwell.Stop()
 	}
+	if a.userDragged == nil {
+		a.userDragged = map[winapi.HWND]bool{}
+	}
+	a.userDragged[h] = true
 	home := a.displayByHandle(winapi.MonitorFromRect(winapi.FrameBounds(h)))
 	a.drag = &drag{h: h, from: winapi.WindowRect(h), home: home, at: home}
 }

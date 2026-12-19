@@ -491,8 +491,8 @@ func (a *App) classifyBlankClick(d *display, c winapi.DesktopClick) (blank, onSt
 			return false, false
 		}
 	}
-	inStripDown := d.strip != nil && d.strip.visible && d.strip.rect.Contains(c.DownPt)
-	inStripUp := d.strip != nil && d.strip.visible && d.strip.rect.Contains(c.UpPt)
+	inStripDown := d.strip != nil && ((d.strip.visible && d.strip.rect.Contains(c.DownPt)) || (!d.strip.reserveRect.Empty() && d.strip.reserveRect.Contains(c.DownPt)))
+	inStripUp := d.strip != nil && ((d.strip.visible && d.strip.rect.Contains(c.UpPt)) || (!d.strip.reserveRect.Empty() && d.strip.reserveRect.Contains(c.UpPt)))
 	if (!mon.Work.Contains(c.DownPt) && !inStripDown) || (!mon.Work.Contains(c.UpPt) && !inStripUp) {
 		traceClick("reject pt=%v: outside work=%v strip=%v", c.UpPt, mon.Work, d.strip != nil)
 		return false, false
@@ -517,7 +517,7 @@ func (a *App) classifyBlankClick(d *display, c winapi.DesktopClick) (blank, onSt
 			!winapi.IsDesktopWindow(c.DownFg) && !winapi.IsDesktopWindow(fgRoot) &&
 			!winapi.IsTaskbar(c.DownFg) && !winapi.IsTaskbar(fgRoot) &&
 			!isOwnProcessWindow(fgRoot) {
-			if _, listed := a.listed(fgRoot); !listed {
+			if _, listed := a.listed(fgRoot); !listed && winapi.ClassName(fgRoot) != "Ghost" {
 				traceClick("reject pt=%v: mouse-down foreground was unlisted tool/drawer %#x %q class=%q",
 					c.UpPt, fgRoot, winapi.Title(fgRoot), winapi.ClassName(fgRoot))
 				return false, false
@@ -596,6 +596,7 @@ func isTrayClick(c winapi.DesktopClick) bool {
 // switches cleanly onto the stage.
 func (a *App) onTrayLeftClick() {
 	a.lastTrayClick = time.Now()
+	a.lastExplorerOpen = time.Time{}
 	a.trayTopParked = 0
 	for _, w := range a.windows {
 		if a.park != nil && a.park.IsParked(w.HWND) {
@@ -675,7 +676,10 @@ func (a *App) onParkedShow(h winapi.HWND) {
 	}
 }
 
-const explorerOpenWindow = 2500 * time.Millisecond
+const (
+	explorerOpenWindow        = 2500 * time.Millisecond
+	explorerDoubleClickWindow = 4000 * time.Millisecond
+)
 
 func isExplorerWindow(w catalog.Window) bool {
 	return settings.ExeName(w.Exe) == "explorer"
@@ -716,7 +720,7 @@ func (a *App) shouldJoinExplorer(d *display, w catalog.Window, now time.Time) bo
 	if !a.lastTrayClick.IsZero() && now.Sub(a.lastTrayClick) <= 1500*time.Millisecond {
 		return false
 	}
-	if !a.lastExplorerOpen.IsZero() && now.Sub(a.lastExplorerOpen) <= explorerOpenWindow {
+	if !a.lastExplorerOpen.IsZero() && now.Sub(a.lastExplorerOpen) <= explorerDoubleClickWindow {
 		return true
 	}
 	at, ok := a.seen[w.HWND]
@@ -775,7 +779,7 @@ func (a *App) onDesktopClick(c winapi.DesktopClick) {
 	runAfterVerify := func(action func(), tag string) {
 		go func() {
 			t0 := time.Now()
-			if !onStrip && winapi.IsDesktopIconAt(pt) {
+			if winapi.IsDesktopIconAt(pt) {
 				traceClick("ignore-%s pt=%v: desktop icon", tag, pt)
 				return
 			}
@@ -1354,8 +1358,8 @@ func (a *App) onWinEvent(event uint32, h winapi.HWND) {
 			a.dragOver()
 		}
 		// Moves of parked windows are ours. Others only matter for whether
-		// a floating strip is covered.
-		if !a.park.IsParked(h) && a.settings.Mode == settings.Floating && a.coverTimer == nil && winapi.Root(h) == h {
+		// an auto-hiding strip is covered.
+		if !a.park.IsParked(h) && a.settings.TracksCovered() && a.coverTimer == nil && winapi.Root(h) == h {
 			a.coverTimer = after(50*time.Millisecond, a.updateCovered)
 		}
 		return
@@ -1507,6 +1511,14 @@ func (a *App) settleForeground() {
 		return
 	}
 	a.fg.h = 0
+	if d0 := a.displayOf(w); d0 != nil && a.managed(d0) &&
+		shouldAutoFitNewWindow(a.seen[w.HWND], time.Now(), a.userDragged[w.HWND], a.drag != nil) {
+		if _, moved := a.fitNewOverflowingWindow(&w, a.visibleStagePeers(w.HWND)); moved {
+			if idx := slices.IndexFunc(a.windows, func(x catalog.Window) bool { return x.HWND == w.HWND }); idx >= 0 {
+				a.windows[idx] = w
+			}
+		}
+	}
 	d := a.displayOf(w)
 	debugf("foreground settled on %q (%s) hold=%v", w.Title, func() string {
 		if d == nil {
@@ -1534,6 +1546,7 @@ func (a *App) settleForeground() {
 	// A companion (or a file opened directly from File Explorer) comes beside
 	// the stage instead and leaves it with its windows.
 	companion := a.settings.Companion(w.Exe) || a.shouldJoinExplorer(d, w, time.Now())
+	a.lastExplorerOpen = time.Time{}
 	a.switchStage(d, d.model.Coming(w.App, companion), w.HWND, false, true)
 }
 

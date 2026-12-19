@@ -136,3 +136,9 @@ func TestIsBrowserPopup(t *testing.T) {
 		}
 	}
 }
+
+func TestExcludedGhostClass(t *testing.T) {
+	if !excludedClasses["Ghost"] {
+		t.Fatal(`excludedClasses["Ghost"] must be true so DWM Not-Responding proxy windows do not duplicate cards`)
+	}
+}

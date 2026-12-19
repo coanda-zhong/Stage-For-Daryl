@@ -92,8 +92,9 @@ var (
 
 	procOpenProcess                = kernel32.NewProc("OpenProcess")
 	procCloseHandle                = kernel32.NewProc("CloseHandle")
-	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
-	procGetCurrentThreadId         = kernel32.NewProc("GetCurrentThreadId")
+	procQueryFullProcessImageNameW   = kernel32.NewProc("QueryFullProcessImageNameW")
+	procGetCurrentThreadId           = kernel32.NewProc("GetCurrentThreadId")
+	procSetProcessShutdownParameters = kernel32.NewProc("SetProcessShutdownParameters")
 
 	procSetWindowSubclass    = comctl32.NewProc("SetWindowSubclass")
 	procRemoveWindowSubclass = comctl32.NewProc("RemoveWindowSubclass")
